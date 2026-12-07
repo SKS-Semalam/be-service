@@ -1,0 +1,128 @@
+// Prisma v6 Schema for GO Saudagar Back-End (Supabase PostgreSQL)
+// Aligned with docs/dokumen-tim/schema.sql and API_CONTRACT.md v1.2
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model AdminUser {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  username      String    @unique @db.VarChar(50)
+  passwordHash  String    @map("password_hash") @db.Text
+  isActive      Boolean   @default(true) @map("is_active")
+  lastLoginAt   DateTime? @map("last_login_at") @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  approvedItems Item[]    @relation("ApprovedByAdmin")
+
+  @@map("admin_users")
+}
+
+model Session {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  phoneNumber  String   @unique @map("phone_number") @db.VarChar(20)
+  partialItems Json     @default("[]") @map("partial_items") @db.JsonB
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastActiveAt DateTime @default(now()) @map("last_active_at") @db.Timestamptz(6)
+
+  chatMessages ChatMessage[]
+  orders       Order[]
+  aiLogs       AiInferenceLog[]
+
+  @@index([lastActiveAt(sort: Desc)], map: "idx_sessions_last_active")
+  @@map("sessions")
+}
+
+model ChatMessage {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId String   @map("session_id") @db.Uuid
+  direction String   @db.VarChar(3)
+  text      String   @db.Text
+  wamid     String?  @unique @db.VarChar(255)
+  intent    String?  @db.VarChar(20)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt(sort: Desc)], map: "idx_chat_messages_session_created")
+  @@map("chat_messages")
+}
+
+model Order {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId String   @map("session_id") @db.Uuid
+  status    String   @default("open") @db.VarChar(10)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  items   Item[]
+
+  @@index([sessionId, createdAt(sort: Desc)], map: "idx_orders_session")
+  @@map("orders")
+}
+
+model Item {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId          String?   @map("order_id") @db.Uuid
+  namaBarang       String    @map("nama_barang") @db.VarChar(120)
+  kategori         String    @db.VarChar(60)
+  jumlah           Int
+  satuan           String    @db.VarChar(10)
+  estimasiNilai    BigInt    @map("estimasi_nilai")
+  negaraTujuan     String?   @map("negara_tujuan") @db.Char(2)
+  catatanAdmin     String?   @map("catatan_admin") @db.VarChar(500)
+
+  riskLevel        String?   @map("risk_level") @db.VarChar(6)
+  riskScore        Decimal?  @map("risk_score") @db.Decimal(4, 3)
+  riskReason       String?   @map("risk_reason") @db.Text
+  riskModelVersion String?   @map("risk_model_version") @db.VarChar(50)
+  isDangerous      Boolean   @default(false) @map("is_dangerous")
+
+  status           String    @default("pending") @db.VarChar(10)
+  source           String    @db.VarChar(10)
+  originalMessage  String?   @map("original_message") @db.Text
+  approvedBy       String?   @map("approved_by") @db.Uuid
+  approvedAt       DateTime? @map("approved_at") @db.Timestamptz(6)
+  deletedAt        DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  order Order?     @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  admin AdminUser? @relation("ApprovedByAdmin", fields: [approvedBy], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt(sort: Desc)], map: "idx_items_status_created")
+  @@index([riskLevel, status], map: "idx_items_risk_status")
+  @@index([orderId], map: "idx_items_order")
+  @@map("items")
+}
+
+// Checklist B21 & SSOT U-9: Audit trail of Gen AI service responses
+model AiInferenceLog {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId        String   @map("session_id") @db.Uuid
+  requestId        String?  @map("request_id") @db.VarChar(64)
+  intent           String   @db.VarChar(30)
+  extractedItems   Json     @default("[]") @map("extracted_items") @db.JsonB
+  missingFields    Json     @default("[]") @map("missing_fields") @db.JsonB
+  escalate         Boolean  @default(false)
+  escalationReason String?  @map("escalation_reason") @db.VarChar(50)
+  model            String?  @db.VarChar(100)
+  latencyMs        Int?     @map("latency_ms")
+  status           String   @default("success") @db.VarChar(20)
+  errorCode        String?  @map("error_code") @db.VarChar(50)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt(sort: Desc)], map: "idx_ai_logs_session_created")
+  @@map("ai_inference_logs")
+}

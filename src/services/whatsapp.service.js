@@ -4,6 +4,8 @@ const { env } = require('../config/env');
 const { toE164, toWhatsAppId, maskPhone } = require('../utils/phone');
 const { withRetry } = require('../utils/retry');
 const { callChat, predictRisk } = require('./ai.service');
+const { syncOrderItemSummary } = require('./orders.service');
+const { SATUAN_VALUES } = require('../validators/items.validator');
 
 /**
  * Sends a text reply via Meta WhatsApp Cloud API (10s timeout, 2x retry).
@@ -66,6 +68,13 @@ function extractMessagesFromWebhook(body) {
   return results;
 }
 
+function resolveMessageType(rawType) {
+  if (rawType === 'text' || rawType === 'image' || rawType === 'document') {
+    return rawType;
+  }
+  return 'other';
+}
+
 /**
  * Persists incoming WhatsApp message idempotently BEFORE returning 200 to Meta.
  * Returns { session, chatMessage, isDuplicate }.
@@ -74,6 +83,7 @@ async function persistIncomingMessage(msg) {
   const phoneE164 = toE164(msg.from);
   const textBody =
     msg.type === 'text' ? (msg.text?.body || '').slice(0, 2000) : `[non-text:${msg.type || 'unknown'}]`;
+  const messageType = resolveMessageType(msg.type);
 
   const session = await prisma.session.upsert({
     where: { phoneNumber: phoneE164 },
@@ -90,8 +100,11 @@ async function persistIncomingMessage(msg) {
       data: {
         sessionId: session.id,
         direction: 'in',
+        senderRole: 'customer',
+        messageType,
         text: textBody,
         wamid: msg.id,
+        sentAt: new Date(),
       },
     });
     return { session, chatMessage, isDuplicate: false };
@@ -147,7 +160,15 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
     const reply =
       'Maaf, saat ini layanan kami hanya mendukung pesan teks. Silakan kirim detail barang kiriman Anda dalam bentuk teks ya.';
     await prisma.chatMessage.create({
-      data: { sessionId: session.id, direction: 'out', text: reply, intent: 'other' },
+      data: {
+        sessionId: session.id,
+        direction: 'out',
+        senderRole: 'bot',
+        messageType: 'text',
+        text: reply,
+        intent: 'other',
+        sentAt: new Date(),
+      },
     });
     await sendWhatsAppReply(phoneE164, reply, requestId);
     return;
@@ -199,7 +220,15 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
     const fallbackReply = `Maaf, layanan sedang sibuk. Silakan coba lagi sebentar lagi${adminInfo}.`;
 
     await prisma.chatMessage.create({
-      data: { sessionId: session.id, direction: 'out', text: fallbackReply, intent: 'other' },
+      data: {
+        sessionId: session.id,
+        direction: 'out',
+        senderRole: 'bot',
+        messageType: 'text',
+        text: fallbackReply,
+        intent: 'other',
+        sentAt: new Date(),
+      },
     });
     await sendWhatsAppReply(phoneE164, fallbackReply, requestId);
     return;
@@ -231,6 +260,7 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
   const missingFields = Array.isArray(chatRes.missing_fields) ? chatRes.missing_fields : [];
   const extractedItems = Array.isArray(chatRes.extracted_items) ? chatRes.extracted_items : [];
   let hasHighRiskItem = false;
+  let linkedOrderId = null;
 
   if (missingFields.length > 0) {
     // Incomplete order: store partial_items in session, do NOT save to items table
@@ -248,14 +278,23 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
     });
 
     const order = await getOrCreateOpenOrder(session.id);
+    linkedOrderId = order.id;
     const savedItems = [];
 
     for (const rawItem of extractedItems) {
+      const normalizedCountry =
+        typeof rawItem.negara_tujuan === 'string'
+          ? rawItem.negara_tujuan.trim().toUpperCase()
+          : '';
+      const negaraTujuan = /^[A-Z]{2}$/.test(normalizedCountry) ? normalizedCountry : null;
+      const normalizedUnit = String(rawItem.satuan || '').trim().toLowerCase();
+      const satuan = SATUAN_VALUES.includes(normalizedUnit) ? normalizedUnit : 'pcs';
+
       const risk = await predictRisk(
         {
           nama_barang: rawItem.nama_barang,
           kategori: rawItem.kategori,
-          negara_tujuan: rawItem.negara_tujuan || null,
+          negara_tujuan: negaraTujuan,
         },
         requestId
       );
@@ -269,11 +308,9 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
           namaBarang: String(rawItem.nama_barang).slice(0, 120),
           kategori: String(rawItem.kategori).slice(0, 60),
           jumlah: Math.max(1, parseInt(rawItem.jumlah, 10) || 1),
-          satuan: ['pcs', 'kg', 'box', 'pasang', 'lainnya'].includes(rawItem.satuan)
-            ? rawItem.satuan
-            : 'pcs',
+          satuan,
           estimasiNilai: BigInt(Math.max(0, Math.round(Number(rawItem.estimasi_nilai) || 0))),
-          negaraTujuan: rawItem.negara_tujuan || null,
+          negaraTujuan,
           riskLevel: risk ? risk.risk_level : null,
           riskScore: risk ? risk.risk_score : null,
           riskReason: risk ? (risk.reason ?? null) : null,
@@ -287,6 +324,13 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
       savedItems.push(created);
     }
 
+    await Promise.all([
+      syncOrderItemSummary(order.id),
+      prisma.chatMessage.update({
+        where: { id: chatMessage.id },
+        data: { orderId: order.id },
+      }),
+    ]);
     finalReply = `${finalReply}\n\n${formatConfirmationSummary(savedItems)}`;
   }
 
@@ -301,9 +345,13 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
   await prisma.chatMessage.create({
     data: {
       sessionId: session.id,
+      orderId: linkedOrderId,
       direction: 'out',
+      senderRole: 'bot',
+      messageType: 'text',
       text: finalReply,
       intent: chatRes.intent || 'other',
+      sentAt: new Date(),
     },
   });
 

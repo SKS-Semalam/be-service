@@ -1,6 +1,16 @@
 const { prisma } = require('../config/prisma');
-const { predictRisk } = require('./ai.service');
+const { resolveItemRisk, syncOrderItemSummary } = require('./orders.service');
 const { NotFoundError, ConflictError } = require('../utils/errors');
+
+function parseServiceOptions(optionsOrRequestId) {
+  if (typeof optionsOrRequestId === 'object' && optionsOrRequestId !== null) {
+    return {
+      authType: optionsOrRequestId.authType || 'admin',
+      requestId: optionsOrRequestId.requestId,
+    };
+  }
+  return { authType: 'admin', requestId: optionsOrRequestId };
+}
 
 /**
  * Serializes a Prisma Item (with optional order.session) to API_CONTRACT 3.1 shape.
@@ -9,11 +19,17 @@ function serializeItem(item) {
   return {
     id: item.id,
     order_id: item.orderId ?? null,
+    item_position: item.itemPosition ?? null,
     nama_barang: item.namaBarang,
     kategori: item.kategori,
+    brand_info: item.brandInfo ?? null,
     jumlah: item.jumlah,
     satuan: item.satuan,
     estimasi_nilai: Number(item.estimasiNilai),
+    declared_value:
+      item.declaredValue !== null && item.declaredValue !== undefined
+        ? Number(item.declaredValue)
+        : null,
     negara_tujuan: item.negaraTujuan ?? null,
     risk_level: item.riskLevel ?? null,
     risk_score: item.riskScore !== null && item.riskScore !== undefined ? Number(item.riskScore) : null,
@@ -44,13 +60,17 @@ function buildOrderBy(sort) {
   }
 }
 
-async function listItems({ status, risk, q, sort = 'newest', page = 1, limit = 20 }) {
+async function listItems({ status, risk, order_id: orderId, q, sort = 'newest', page = 1, limit = 20 }) {
   const where = {
     status: status ? status : { not: 'deleted' },
   };
 
   if (risk) {
     where.riskLevel = risk;
+  }
+
+  if (orderId) {
+    where.orderId = orderId;
   }
 
   if (q) {
@@ -117,40 +137,51 @@ async function getItemById(id) {
   return serializeItem(item);
 }
 
-async function createManualItem(data, requestId) {
-  const risk = await predictRisk(
-    {
-      nama_barang: data.nama_barang,
-      kategori: data.kategori,
-      negara_tujuan: data.negara_tujuan ?? null,
-    },
-    requestId
-  );
+async function createManualItem(data, optionsOrRequestId) {
+  const { authType, requestId } = parseServiceOptions(optionsOrRequestId);
+
+  if (data.order_id) {
+    const orderExists = await prisma.order.findUnique({
+      where: { id: data.order_id },
+      select: { id: true },
+    });
+    if (!orderExists) {
+      throw new NotFoundError('Order tidak ditemukan.');
+    }
+  }
+
+  const riskFields = await resolveItemRisk(data, authType, requestId);
 
   const created = await prisma.item.create({
     data: {
-      orderId: null,
+      orderId: data.order_id ?? null,
+      itemPosition: data.item_position ?? null,
       namaBarang: data.nama_barang,
       kategori: data.kategori,
+      brandInfo: data.brand_info ?? null,
       jumlah: data.jumlah,
       satuan: data.satuan,
       estimasiNilai: BigInt(data.estimasi_nilai),
+      declaredValue: data.declared_value ?? null,
       negaraTujuan: data.negara_tujuan ?? null,
       catatanAdmin: data.catatan_admin ?? null,
-      riskLevel: risk ? risk.risk_level : null,
-      riskScore: risk ? risk.risk_score : null,
-      riskReason: risk ? (risk.reason ?? null) : null,
-      riskModelVersion: risk ? (risk.model_version ?? null) : null,
-      isDangerous: risk ? Boolean(risk.is_dangerous ?? risk.risk_level === 'high') : false,
+      originalMessage: data.original_message ?? null,
+      ...riskFields,
       status: 'pending',
-      source: 'manual',
+      source: authType === 'internal_service' ? 'ai_api' : 'manual',
     },
   });
+
+  if (created.orderId) {
+    await syncOrderItemSummary(created.orderId);
+  }
 
   return serializeItem(created);
 }
 
-async function updateItem(id, data, requestId) {
+async function updateItem(id, data, optionsOrRequestId) {
+  const { authType, requestId } = parseServiceOptions(optionsOrRequestId);
+
   const existing = await prisma.item.findUnique({
     where: { id },
     include: {
@@ -173,42 +204,57 @@ async function updateItem(id, data, requestId) {
     );
   }
 
+  if (data.order_id && data.order_id !== existing.orderId) {
+    const targetOrder = await prisma.order.findUnique({
+      where: { id: data.order_id },
+      select: { id: true },
+    });
+    if (!targetOrder) {
+      throw new NotFoundError('Order tidak ditemukan.');
+    }
+  }
+
+  const nextNamaBarang = data.nama_barang !== undefined ? data.nama_barang : existing.namaBarang;
+  const nextKategori = data.kategori !== undefined ? data.kategori : existing.kategori;
+  const nextNegaraTujuan =
+    data.negara_tujuan !== undefined ? data.negara_tujuan : (existing.negaraTujuan ?? null);
+
   const riskInputsChanged =
-    existing.namaBarang !== data.nama_barang ||
-    existing.kategori !== data.kategori ||
-    (existing.negaraTujuan ?? null) !== (data.negara_tujuan ?? null);
+    existing.namaBarang !== nextNamaBarang ||
+    existing.kategori !== nextKategori ||
+    (existing.negaraTujuan ?? null) !== nextNegaraTujuan;
 
   let riskPatch = {};
-  if (riskInputsChanged) {
-    const risk = await predictRisk(
+  if (riskInputsChanged || (authType === 'internal_service' && data.risk_level)) {
+    riskPatch = await resolveItemRisk(
       {
-        nama_barang: data.nama_barang,
-        kategori: data.kategori,
-        negara_tujuan: data.negara_tujuan ?? null,
+        ...data,
+        nama_barang: nextNamaBarang,
+        kategori: nextKategori,
+        negara_tujuan: nextNegaraTujuan,
       },
+      authType,
       requestId
     );
-    riskPatch = {
-      riskLevel: risk ? risk.risk_level : null,
-      riskScore: risk ? risk.risk_score : null,
-      riskReason: risk ? (risk.reason ?? null) : null,
-      riskModelVersion: risk ? (risk.model_version ?? null) : null,
-      isDangerous: risk ? Boolean(risk.is_dangerous ?? risk.risk_level === 'high') : false,
-    };
   }
+
+  const updateData = { ...riskPatch };
+  if (data.order_id !== undefined) updateData.orderId = data.order_id;
+  if (data.item_position !== undefined) updateData.itemPosition = data.item_position;
+  if (data.nama_barang !== undefined) updateData.namaBarang = data.nama_barang;
+  if (data.kategori !== undefined) updateData.kategori = data.kategori;
+  if (data.brand_info !== undefined) updateData.brandInfo = data.brand_info;
+  if (data.jumlah !== undefined) updateData.jumlah = data.jumlah;
+  if (data.satuan !== undefined) updateData.satuan = data.satuan;
+  if (data.estimasi_nilai !== undefined) updateData.estimasiNilai = BigInt(data.estimasi_nilai);
+  if (data.declared_value !== undefined) updateData.declaredValue = data.declared_value;
+  if (data.negara_tujuan !== undefined) updateData.negaraTujuan = data.negara_tujuan;
+  if (data.catatan_admin !== undefined) updateData.catatanAdmin = data.catatan_admin;
+  if (data.original_message !== undefined) updateData.originalMessage = data.original_message;
 
   const updated = await prisma.item.update({
     where: { id },
-    data: {
-      namaBarang: data.nama_barang,
-      kategori: data.kategori,
-      jumlah: data.jumlah,
-      satuan: data.satuan,
-      estimasiNilai: BigInt(data.estimasi_nilai),
-      negaraTujuan: data.negara_tujuan ?? null,
-      catatanAdmin: data.catatan_admin ?? null,
-      ...riskPatch,
-    },
+    data: updateData,
     include: {
       order: {
         include: {
@@ -217,6 +263,13 @@ async function updateItem(id, data, requestId) {
       },
     },
   });
+
+  if (existing.orderId && existing.orderId !== updated.orderId) {
+    await syncOrderItemSummary(existing.orderId);
+  }
+  if (updated.orderId) {
+    await syncOrderItemSummary(updated.orderId);
+  }
 
   return serializeItem(updated);
 }
@@ -239,6 +292,14 @@ async function softDeleteItem(id) {
       throw new NotFoundError('Barang tidak ditemukan.');
     }
     throw new ConflictError('Barang sudah dihapus sebelumnya.', 'INVALID_STATUS_TRANSITION');
+  }
+
+  const deletedItem = await prisma.item.findUnique({
+    where: { id },
+    select: { orderId: true },
+  });
+  if (deletedItem?.orderId) {
+    await syncOrderItemSummary(deletedItem.orderId);
   }
 }
 

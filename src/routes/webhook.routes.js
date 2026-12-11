@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const express = require('express');
 const { env } = require('../config/env');
 const { verifyWhatsAppSignature } = require('../middlewares/webhookAuth');
@@ -8,6 +9,14 @@ const {
 } = require('../services/whatsapp.service');
 
 const router = express.Router();
+
+function verifyTokenTimingSafe(provided, expected) {
+  if (typeof provided !== 'string' || !expected) return false;
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
 
 /**
  * GET /webhook/whatsapp
@@ -20,8 +29,7 @@ router.get('/whatsapp', (req, res) => {
 
   if (
     mode === 'subscribe' &&
-    env.whatsappVerifyToken &&
-    token === env.whatsappVerifyToken &&
+    verifyTokenTimingSafe(token, env.whatsappVerifyToken) &&
     challenge !== undefined
   ) {
     return res.status(200).send(String(challenge));

@@ -85,7 +85,7 @@ function mockChatResponse({ message, pending_items: pendingItems = [] }) {
   }
 
   // Parse simple order pattern, e.g. "kimchi 3 pcs 450rb" or "baterai lithium 2 pcs 300000"
-  const qtyMatch = lower.match(/(\d+)\s*(pcs|kg|box|pasang)/i);
+  const qtyMatch = lower.match(/(\d+)\s*(pcs|pack|btl|kg|box|pasang|set)/i);
   const priceMatch = lower.match(/(\d+)\s*(rb|ribu|jt|juta)?\b(?:\s*$|\s+ke\s+)/i) || lower.match(/(?:rp\.?\s*)(\d+)/i);
 
   let estimasiNilai = null;

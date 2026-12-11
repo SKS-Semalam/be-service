@@ -1,6 +1,12 @@
 const { prisma } = require('../config/prisma');
 const { resolveItemRisk, syncOrderItemSummary } = require('./orders.service');
 const { NotFoundError, ConflictError } = require('../utils/errors');
+const {
+  DEFAULT_ITEM_KATEGORI,
+  DEFAULT_ITEM_JUMLAH,
+  DEFAULT_ITEM_SATUAN,
+  DEFAULT_ITEM_ESTIMASI_NILAI,
+} = require('../validators/items.validator');
 
 function parseServiceOptions(optionsOrRequestId) {
   if (typeof optionsOrRequestId === 'object' && optionsOrRequestId !== null) {
@@ -157,11 +163,11 @@ async function createManualItem(data, optionsOrRequestId) {
       orderId: data.order_id ?? null,
       itemPosition: data.item_position ?? null,
       namaBarang: data.nama_barang,
-      kategori: data.kategori,
+      kategori: data.kategori || DEFAULT_ITEM_KATEGORI,
       brandInfo: data.brand_info ?? null,
-      jumlah: data.jumlah,
-      satuan: data.satuan,
-      estimasiNilai: BigInt(data.estimasi_nilai),
+      jumlah: data.jumlah ?? DEFAULT_ITEM_JUMLAH,
+      satuan: data.satuan || DEFAULT_ITEM_SATUAN,
+      estimasiNilai: BigInt(data.estimasi_nilai ?? DEFAULT_ITEM_ESTIMASI_NILAI),
       declaredValue: data.declared_value ?? null,
       negaraTujuan: data.negara_tujuan ?? null,
       catatanAdmin: data.catatan_admin ?? null,
@@ -319,6 +325,13 @@ async function approveItem(id, adminId, confirmHighRisk = false) {
     );
   }
 
+  if (!Number.isInteger(existing.jumlah) || existing.jumlah < 1) {
+    throw new ConflictError(
+      'Jumlah barang harus minimal 1 sebelum dapat disetujui.',
+      'INVALID_QUANTITY_FOR_APPROVAL'
+    );
+  }
+
   if (existing.riskLevel === 'high' && confirmHighRisk !== true) {
     throw new ConflictError(
       'Barang ini memiliki risiko tinggi dan memerlukan konfirmasi eksplisit.',
@@ -328,7 +341,7 @@ async function approveItem(id, adminId, confirmHighRisk = false) {
 
   const now = new Date();
   const updatedCount = await prisma.item.updateMany({
-    where: { id, status: 'pending' },
+    where: { id, status: 'pending', jumlah: { gte: 1 } },
     data: {
       status: 'approved',
       approvedAt: now,

@@ -173,6 +173,7 @@ tests/
 ### 4. Items (Barang Kiriman)
 
 > **Satuan yang didukung (`satuan`):** `pcs`, `pack`, `btl`, `kg`, `box`, `pasang`, `set`, `lainnya` *(case-insensitive)*.  
+> **Field Default saat Tambah Item (`POST /items`, `POST /orders`, `POST /orders/:id/items`):** Hanya `nama_barang` yang wajib diisi; `kategori` (default `'Umum'`), `jumlah` (default `0`), `satuan` (default `'pcs'`), dan `estimasi_nilai` (default `0`) bersifat opsional dengan nilai default.  
 > **Sumber (`source`):** `manual` (via Admin JWT), `ai_api` (via `X-Internal-Key`), `whatsapp` (via webhook).  
 > **Alur Status:** `pending` → `approved` \| `deleted`; `approved` → `deleted`.
 
@@ -180,10 +181,10 @@ tests/
 |---|---|---|---|
 | `GET` | `/api/v1/items` | JWT / `X-Internal-Key` | Mengambil daftar barang beserta pagination (`meta`) dan statistik chip (`summary: { pending, approved, high_risk }`). Query: `status` (`pending\|approved\|deleted`), `risk` (`low\|medium\|high`), `order_id`, `q` (cari nama/kategori), `sort` (`newest\|attention\|value_desc`), `page`, `limit`. |
 | `GET` | `/api/v1/items/:id` | JWT / `X-Internal-Key` | Mengambil detail 1 barang (termasuk `customer_phone` jika terhubung ke order & session). |
-| `POST` | `/api/v1/items` | JWT / `X-Internal-Key` | Menambah barang baru (opsional terhubung ke `order_id` yang sudah ada). Wajib mengisi `nama_barang`, `kategori`, `jumlah`, `satuan`, `estimasi_nilai`; opsional `order_id`, `item_position`, `brand_info`, `declared_value`, `negara_tujuan`, `catatan_admin`, `original_message`. Otomatis melakukan prediksi risiko ML dan menyinkronkan `order.item_summary`. |
+| `POST` | `/api/v1/items` | JWT / `X-Internal-Key` | Menambah barang baru (opsional terhubung ke `order_id` yang sudah ada). Hanya wajib mengisi `nama_barang`; opsional dengan default `kategori` (`"Umum"`), `jumlah` (`0`), `satuan` (`"pcs"`), `estimasi_nilai` (`0`), serta opsional `order_id`, `item_position`, `brand_info`, `declared_value`, `negara_tujuan`, `catatan_admin`, `original_message`. Otomatis melakukan prediksi risiko ML dan menyinkronkan `order.item_summary`. |
 | `PUT` / `PATCH` | `/api/v1/items/:id` | JWT / `X-Internal-Key` | Memperbarui barang berstatus `pending` secara **parsial** (**semua field opsional**, minimal 1 field diisi). Menolak jika status bukan `pending` (`409`). Memvalidasi keberadaan `order_id` baru, menghitung ulang risiko jika `nama_barang`/`kategori`/`negara_tujuan` berubah, dan menyinkronkan `item_summary` pada order lama maupun order baru. |
 | `DELETE` | `/api/v1/items/:id` | **Admin JWT saja** | Melakukan *soft delete* (`status = "deleted"`, `deleted_at = now()`) dan memperbarui `order.item_summary`. Mengembalikan `204 No Content`. |
-| `POST` | `/api/v1/items/:id/approve` | **Admin JWT saja** | Menyetujui barang `pending` menjadi `approved` secara atomik. Untuk barang dengan `risk_level: "high"`, body wajib menyertakan `{ "confirm_high_risk": true }` (jika tidak, mengembalikan `409 HIGH_RISK_CONFIRMATION_REQUIRED`). |
+| `POST` | `/api/v1/items/:id/approve` | **Admin JWT saja** | Menyetujui barang `pending` menjadi `approved` secara atomik. **Wajib memiliki `jumlah >= 1`** sebelum disetujui (`409 INVALID_QUANTITY_FOR_APPROVAL` jika `jumlah < 1`). Untuk barang dengan `risk_level: "high"`, body wajib menyertakan `{ "confirm_high_risk": true }` (jika tidak, mengembalikan `409 HIGH_RISK_CONFIRMATION_REQUIRED`). |
 
 **Contoh `PATCH /api/v1/items/:id` (parsial):**
 ```json

@@ -2,6 +2,12 @@ const { prisma } = require('../config/prisma');
 const { predictRisk } = require('./ai.service');
 const { toE164 } = require('../utils/phone');
 const { NotFoundError, ConflictError, ValidationError } = require('../utils/errors');
+const {
+  DEFAULT_ITEM_KATEGORI,
+  DEFAULT_ITEM_JUMLAH,
+  DEFAULT_ITEM_SATUAN,
+  DEFAULT_ITEM_ESTIMASI_NILAI,
+} = require('../validators/items.validator');
 
 const CORE_ORDER_FIELD_MAP = {
   external_session_id: 'externalSessionId',
@@ -257,7 +263,7 @@ async function resolveItemRisk(itemData, authType, requestId) {
   const risk = await predictRisk(
     {
       nama_barang: itemData.nama_barang,
-      kategori: itemData.kategori || 'Umum',
+      kategori: itemData.kategori || DEFAULT_ITEM_KATEGORI,
       negara_tujuan: itemData.negara_tujuan ?? null,
     },
     requestId
@@ -276,11 +282,11 @@ function buildItemCreatePayload(itemData, riskFields, authType, defaultPosition)
   return {
     itemPosition: itemData.item_position ?? defaultPosition,
     namaBarang: itemData.nama_barang,
-    kategori: itemData.kategori || 'Umum',
+    kategori: itemData.kategori || DEFAULT_ITEM_KATEGORI,
     brandInfo: itemData.brand_info ?? null,
-    jumlah: itemData.jumlah,
-    satuan: itemData.satuan,
-    estimasiNilai: BigInt(itemData.estimasi_nilai ?? 0),
+    jumlah: itemData.jumlah ?? DEFAULT_ITEM_JUMLAH,
+    satuan: itemData.satuan || DEFAULT_ITEM_SATUAN,
+    estimasiNilai: BigInt(itemData.estimasi_nilai ?? DEFAULT_ITEM_ESTIMASI_NILAI),
     declaredValue: itemData.declared_value ?? null,
     negaraTujuan: itemData.negara_tujuan ?? null,
     catatanAdmin: itemData.catatan_admin ?? null,

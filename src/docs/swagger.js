@@ -49,7 +49,7 @@ const swaggerSpec = {
       },
       ItemInput: {
         type: 'object',
-        required: ['nama_barang', 'kategori', 'jumlah', 'satuan', 'estimasi_nilai'],
+        required: ['nama_barang'],
         properties: {
           order_id: {
             type: 'string',
@@ -60,15 +60,16 @@ const swaggerSpec = {
           },
           item_position: { type: 'integer', minimum: 1, nullable: true, example: 1 },
           nama_barang: { type: 'string', minLength: 2, maxLength: 120, example: 'Dodol Garut' },
-          kategori: { type: 'string', minLength: 2, maxLength: 60, example: 'Makanan' },
+          kategori: { type: 'string', minLength: 2, maxLength: 60, default: 'Umum', example: 'Makanan' },
           brand_info: { type: 'string', maxLength: 120, nullable: true, example: 'INDOFOOD' },
-          jumlah: { type: 'integer', minimum: 1, example: 5 },
+          jumlah: { type: 'integer', minimum: 0, default: 0, example: 5 },
           satuan: {
             type: 'string',
             enum: ['pcs', 'pack', 'btl', 'kg', 'box', 'pasang', 'set', 'lainnya'],
+            default: 'pcs',
             example: 'box',
           },
-          estimasi_nilai: { type: 'integer', minimum: 0, example: 250000 },
+          estimasi_nilai: { type: 'integer', minimum: 0, default: 0, example: 250000 },
           declared_value: { type: 'number', minimum: 0, nullable: true, example: 8.8 },
           negara_tujuan: { type: 'string', pattern: '^[A-Z]{2}$', nullable: true, example: 'KR' },
           catatan_admin: { type: 'string', maxLength: 500, nullable: true, example: 'Titipan Bu Rina' },
@@ -88,7 +89,7 @@ const swaggerSpec = {
           nama_barang: { type: 'string', minLength: 2, maxLength: 120 },
           kategori: { type: 'string', minLength: 2, maxLength: 60 },
           brand_info: { type: 'string', maxLength: 120, nullable: true },
-          jumlah: { type: 'integer', minimum: 1 },
+          jumlah: { type: 'integer', minimum: 0 },
           satuan: {
             type: 'string',
             enum: ['pcs', 'pack', 'btl', 'kg', 'box', 'pasang', 'set', 'lainnya'],
@@ -102,16 +103,17 @@ const swaggerSpec = {
       },
       OrderItemInput: {
         type: 'object',
-        required: ['nama_barang', 'jumlah', 'satuan'],
+        required: ['nama_barang'],
         properties: {
           item_position: { type: 'integer', minimum: 1, nullable: true },
           nama_barang: { type: 'string', minLength: 2, maxLength: 120, example: 'KERIPIK' },
           kategori: { type: 'string', minLength: 2, maxLength: 60, default: 'Umum' },
           brand_info: { type: 'string', maxLength: 120, nullable: true },
-          jumlah: { type: 'integer', minimum: 1, example: 5 },
+          jumlah: { type: 'integer', minimum: 0, default: 0, example: 5 },
           satuan: {
             type: 'string',
             enum: ['pcs', 'pack', 'btl', 'kg', 'box', 'pasang', 'set', 'lainnya'],
+            default: 'pcs',
             example: 'pcs',
           },
           estimasi_nilai: { type: 'integer', minimum: 0, default: 0, example: 140000 },
@@ -359,7 +361,7 @@ const swaggerSpec = {
     },
     '/items/{id}/approve': {
       post: {
-        summary: 'Approve barang (wajib confirm_high_risk: true jika risk_level high)',
+        summary: 'Approve barang (wajib jumlah >= 1; dan confirm_high_risk: true jika risk_level high)',
         tags: ['Items'],
         security: [{ BearerAuth: [] }],
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
@@ -375,7 +377,9 @@ const swaggerSpec = {
         },
         responses: {
           200: { description: 'Disetujui' },
-          409: { description: 'HIGH_RISK_CONFIRMATION_REQUIRED / INVALID_STATUS_TRANSITION' },
+          409: {
+            description: 'INVALID_QUANTITY_FOR_APPROVAL / HIGH_RISK_CONFIRMATION_REQUIRED / INVALID_STATUS_TRANSITION',
+          },
         },
       },
     },

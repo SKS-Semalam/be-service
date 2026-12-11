@@ -1,5 +1,17 @@
 const { z } = require('zod');
-const { RISK_VALUES, satuanSchema, uuidSchema } = require('./items.validator');
+const {
+  RISK_VALUES,
+  DEFAULT_ITEM_KATEGORI,
+  DEFAULT_ITEM_JUMLAH,
+  DEFAULT_ITEM_SATUAN,
+  DEFAULT_ITEM_ESTIMASI_NILAI,
+  blankToUndefined,
+  kategoriBaseSchema,
+  jumlahBaseSchema,
+  estimasiNilaiBaseSchema,
+  satuanSchema,
+  uuidSchema,
+} = require('./items.validator');
 
 const ECOMMERCE_TYPES = ['A', 'B', 'C', 'Z'];
 const ORDER_STATUSES = ['open', 'closed'];
@@ -64,23 +76,14 @@ const orderItemInputSchema = z
       .trim()
       .min(2, 'Nama barang minimal 2 karakter.')
       .max(120, 'Nama barang maksimal 120 karakter.'),
-    kategori: z
-      .string()
-      .trim()
-      .min(2, 'Kategori minimal 2 karakter.')
-      .max(60, 'Kategori maksimal 60 karakter.')
-      .default('Umum'),
+    kategori: z.preprocess(blankToUndefined, kategoriBaseSchema.default(DEFAULT_ITEM_KATEGORI)),
     brand_info: optionalTrimmedString(120),
-    jumlah: z
-      .number({ message: 'Jumlah harus berupa angka.' })
-      .int('Jumlah harus berupa bilangan bulat.')
-      .min(1, 'Jumlah minimal 1.'),
-    satuan: satuanSchema,
-    estimasi_nilai: z
-      .number({ message: 'Estimasi nilai harus berupa angka.' })
-      .int('Estimasi nilai harus berupa bilangan bulat Rupiah tanpa desimal.')
-      .min(0, 'Estimasi nilai tidak boleh negatif.')
-      .default(0),
+    jumlah: z.preprocess(blankToUndefined, jumlahBaseSchema.default(DEFAULT_ITEM_JUMLAH)),
+    satuan: z.preprocess(blankToUndefined, satuanSchema.default(DEFAULT_ITEM_SATUAN)),
+    estimasi_nilai: z.preprocess(
+      blankToUndefined,
+      estimasiNilaiBaseSchema.default(DEFAULT_ITEM_ESTIMASI_NILAI)
+    ),
     declared_value: z
       .number({ message: 'Nilai deklarasi harus berupa angka.' })
       .min(0, 'Nilai deklarasi tidak boleh negatif.')

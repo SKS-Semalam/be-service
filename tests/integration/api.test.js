@@ -1350,4 +1350,335 @@ describe('GO Saudagar Back-End API Integration & Contract Tests', () => {
       'Pengirim: Ovan, Penerima: Gunawan\nKeripik 5 pcs 8.8 USD'
     );
   });
+
+  it('POST /api/v1/items applies defaults for optional kategori, jumlah, satuan, and estimasi_nilai', async () => {
+    const token = makeAuthToken();
+    const now = new Date();
+    const itemCreateSpy = vi.spyOn(prisma.item, 'create').mockResolvedValue({
+      id: '22222222-2222-4222-8222-222222222233',
+      orderId: null,
+      itemPosition: null,
+      namaBarang: 'Keripik Pisang',
+      kategori: 'Umum',
+      brandInfo: null,
+      jumlah: 0,
+      satuan: 'pcs',
+      estimasiNilai: BigInt(0),
+      declaredValue: null,
+      negaraTujuan: null,
+      catatanAdmin: null,
+      riskLevel: 'low',
+      riskScore: '0.080',
+      riskReason: 'Kategori barang umum dengan risiko rendah.',
+      riskModelVersion: 'mock-rf-v1',
+      isDangerous: false,
+      status: 'pending',
+      source: 'manual',
+      originalMessage: null,
+      approvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const minRes = await request(app)
+      .post('/api/v1/items')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ nama_barang: 'Keripik Pisang' });
+
+    expect(minRes.status).toBe(201);
+    expect(minRes.body.data).toMatchObject({
+      nama_barang: 'Keripik Pisang',
+      kategori: 'Umum',
+      jumlah: 0,
+      satuan: 'pcs',
+      estimasi_nilai: 0,
+    });
+    expect(itemCreateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          namaBarang: 'Keripik Pisang',
+          kategori: 'Umum',
+          jumlah: 0,
+          satuan: 'pcs',
+          estimasiNilai: BigInt(0),
+        }),
+      })
+    );
+
+    const blankRes = await request(app)
+      .post('/api/v1/items')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        nama_barang: 'Keripik Pisang',
+        kategori: '',
+        jumlah: null,
+        satuan: '   ',
+        estimasi_nilai: null,
+      });
+
+    expect(blankRes.status).toBe(201);
+    expect(itemCreateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          kategori: 'Umum',
+          jumlah: 0,
+          satuan: 'pcs',
+          estimasiNilai: BigInt(0),
+        }),
+      })
+    );
+  });
+
+  it('POST /api/v1/orders and POST /api/v1/orders/:id/items accept item with only nama_barang', async () => {
+    const orderId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01';
+    const now = new Date('2026-12-11T09:00:00Z');
+    const createdItem = {
+      id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01',
+      orderId,
+      itemPosition: 1,
+      namaBarang: 'Bumbu Rendang',
+      kategori: 'Umum',
+      brandInfo: null,
+      jumlah: 0,
+      satuan: 'pcs',
+      estimasiNilai: BigInt(0),
+      declaredValue: null,
+      negaraTujuan: null,
+      catatanAdmin: null,
+      riskLevel: 'low',
+      riskScore: '0.100',
+      riskReason: 'Low risk',
+      riskModelVersion: 'mock-rf-v1',
+      isDangerous: false,
+      status: 'pending',
+      source: 'ai_api',
+      originalMessage: null,
+      approvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const orderCreateMock = vi.fn().mockResolvedValue({
+      id: orderId,
+      sessionId: null,
+      externalSessionId: null,
+      idempotencyKey: null,
+      status: 'open',
+      packageRef: null,
+      hawb: null,
+      grossWeightKg: null,
+      currency: 'IDR',
+      itemSummary: 'Bumbu Rendang',
+      notes: null,
+      session: null,
+      shipper: null,
+      consignee: null,
+      customsMetadata: null,
+      chatMessages: [],
+      items: [createdItem],
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb) => {
+      return cb({ order: { create: orderCreateMock } });
+    });
+
+    const createOrderRes = await request(app)
+      .post('/api/v1/orders')
+      .set('X-Internal-Key', 'test-internal-api-key')
+      .send({
+        items: [{ nama_barang: 'Bumbu Rendang' }],
+      });
+
+    expect(createOrderRes.status).toBe(201);
+    expect(orderCreateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          items: {
+            create: [
+              expect.objectContaining({
+                namaBarang: 'Bumbu Rendang',
+                kategori: 'Umum',
+                jumlah: 0,
+                satuan: 'pcs',
+                estimasiNilai: BigInt(0),
+              }),
+            ],
+          },
+        }),
+      })
+    );
+
+    const token = makeAuthToken();
+    const txItemCreate = vi.fn().mockResolvedValue(createdItem);
+    const txOrderUpdate = vi.fn().mockResolvedValue({});
+    vi.spyOn(prisma.order, 'findUnique')
+      .mockResolvedValueOnce({ id: orderId, sessionId: null, status: 'open' })
+      .mockResolvedValueOnce({
+        id: orderId,
+        sessionId: null,
+        externalSessionId: null,
+        idempotencyKey: null,
+        status: 'open',
+        packageRef: null,
+        hawb: null,
+        grossWeightKg: null,
+        currency: 'IDR',
+        itemSummary: 'Bumbu Rendang',
+        notes: null,
+        session: null,
+        shipper: null,
+        consignee: null,
+        customsMetadata: null,
+        chatMessages: [],
+        items: [createdItem],
+        createdAt: now,
+        updatedAt: now,
+      });
+
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb) => {
+      return cb({
+        item: {
+          aggregate: vi.fn().mockResolvedValue({ _max: { itemPosition: 0 } }),
+          create: txItemCreate,
+          findMany: vi.fn().mockResolvedValue([{ namaBarang: 'Bumbu Rendang' }]),
+        },
+        chatMessage: { create: vi.fn() },
+        order: { update: txOrderUpdate },
+      });
+    });
+
+    const addItemRes = await request(app)
+      .post(`/api/v1/orders/${orderId}/items`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ nama_barang: 'Bumbu Rendang' });
+
+    expect(addItemRes.status).toBe(201);
+    expect(txItemCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          orderId,
+          namaBarang: 'Bumbu Rendang',
+          kategori: 'Umum',
+          jumlah: 0,
+          satuan: 'pcs',
+          estimasiNilai: BigInt(0),
+        }),
+      })
+    );
+  });
+
+  it('PATCH /api/v1/items/:id only updates supplied fields and does not overwrite kategori/jumlah/satuan/estimasi_nilai', async () => {
+    const token = makeAuthToken();
+    const itemId = 'cccccccc-cccc-4ccc-8ccc-cccccccccc01';
+    const now = new Date();
+    const existingItem = {
+      id: itemId,
+      orderId: null,
+      itemPosition: null,
+      namaBarang: 'Kopiko',
+      kategori: 'Makanan',
+      brandInfo: null,
+      jumlah: 7,
+      satuan: 'pack',
+      estimasiNilai: BigInt(95000),
+      declaredValue: null,
+      negaraTujuan: null,
+      catatanAdmin: null,
+      riskLevel: 'low',
+      riskScore: '0.080',
+      riskReason: 'Low risk',
+      riskModelVersion: 'mock-rf-v1',
+      isDangerous: false,
+      status: 'pending',
+      source: 'manual',
+      originalMessage: null,
+      approvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      order: null,
+    };
+
+    vi.spyOn(prisma.item, 'findUnique').mockResolvedValue(existingItem);
+    const updateSpy = vi.spyOn(prisma.item, 'update').mockResolvedValue({
+      ...existingItem,
+      catatanAdmin: 'Cek fisik OK',
+    });
+
+    const patchRes = await request(app)
+      .patch(`/api/v1/items/${itemId}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ catatan_admin: 'Cek fisik OK' });
+
+    expect(patchRes.status).toBe(200);
+    expect(patchRes.body.data.catatan_admin).toBe('Cek fisik OK');
+    const updateArg = updateSpy.mock.calls[0][0].data;
+    expect(updateArg).toEqual({ catatanAdmin: 'Cek fisik OK' });
+    expect(updateArg).not.toHaveProperty('kategori');
+    expect(updateArg).not.toHaveProperty('jumlah');
+    expect(updateArg).not.toHaveProperty('satuan');
+    expect(updateArg).not.toHaveProperty('estimasiNilai');
+  });
+
+  it('POST /api/v1/items/:id/approve rejects jumlah < 1 with 409 INVALID_QUANTITY_FOR_APPROVAL and succeeds when jumlah >= 1', async () => {
+    const token = makeAuthToken();
+    const itemId = 'dddddddd-dddd-4ddd-8ddd-dddddddddd01';
+    const now = new Date();
+    const zeroQtyItem = {
+      id: itemId,
+      orderId: null,
+      itemPosition: null,
+      namaBarang: 'Kue Lapis',
+      kategori: 'Umum',
+      brandInfo: null,
+      jumlah: 0,
+      satuan: 'pcs',
+      estimasiNilai: BigInt(0),
+      declaredValue: null,
+      negaraTujuan: null,
+      catatanAdmin: null,
+      riskLevel: 'low',
+      riskScore: '0.080',
+      riskReason: 'Low risk',
+      riskModelVersion: 'mock-rf-v1',
+      isDangerous: false,
+      status: 'pending',
+      source: 'manual',
+      originalMessage: null,
+      approvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    vi.spyOn(prisma.item, 'findUnique').mockResolvedValueOnce(zeroQtyItem);
+    const updateManySpy = vi.spyOn(prisma.item, 'updateMany').mockResolvedValue({ count: 1 });
+
+    const blockedRes = await request(app)
+      .post(`/api/v1/items/${itemId}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({});
+
+    expect(blockedRes.status).toBe(409);
+    expect(blockedRes.body.error.code).toBe('INVALID_QUANTITY_FOR_APPROVAL');
+    expect(updateManySpy).not.toHaveBeenCalled();
+
+    const validQtyItem = { ...zeroQtyItem, jumlah: 2 };
+    vi.spyOn(prisma.item, 'findUnique')
+      .mockResolvedValueOnce(validQtyItem)
+      .mockResolvedValueOnce({ ...validQtyItem, status: 'approved', approvedAt: now });
+
+    const okRes = await request(app)
+      .post(`/api/v1/items/${itemId}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({});
+
+    expect(okRes.status).toBe(200);
+    expect(okRes.body.data.status).toBe('approved');
+    expect(updateManySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: itemId, status: 'pending', jumlah: { gte: 1 } },
+      })
+    );
+  });
 });

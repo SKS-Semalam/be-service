@@ -32,6 +32,13 @@ const env = {
   whatsappAppSecret: process.env.WHATSAPP_APP_SECRET || '',
   whatsappGraphVersion: process.env.WHATSAPP_GRAPH_VERSION || 'v21.0',
 
+  wahaBaseUrl: (process.env.WAHA_BASE_URL || '').replace(/\/+$/, ''),
+  wahaApiKey: process.env.WAHA_API_KEY || '',
+  wahaSession: process.env.WAHA_SESSION || 'default',
+  wahaWebhookSecret: process.env.WAHA_WEBHOOK_SECRET || '',
+  wahaMinTypingMs: parseInt(process.env.WAHA_MIN_TYPING_MS || '1500', 10),
+  wahaMaxTypingMs: parseInt(process.env.WAHA_MAX_TYPING_MS || '3800', 10),
+
   adminWhatsappNumber: process.env.ADMIN_WHATSAPP_NUMBER || '',
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
 };

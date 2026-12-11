@@ -37,4 +37,40 @@ function verifyWhatsAppSignature(req, res, next) {
   return next();
 }
 
-module.exports = { verifyWhatsAppSignature };
+/**
+ * Optional verification for WAHA webhook requests when WAHA_WEBHOOK_SECRET is configured.
+ * Supports X-Webhook-Hmac (SHA-256 hex) or X-Webhook-Secret header.
+ */
+function verifyWahaWebhook(req, res, next) {
+  if (!env.wahaWebhookSecret) {
+    return next();
+  }
+
+  const hmacHeader = req.headers['x-webhook-hmac'];
+  if (hmacHeader && typeof hmacHeader === 'string' && req.rawBody) {
+    const expectedHex = crypto
+      .createHmac('sha256', env.wahaWebhookSecret)
+      .update(req.rawBody)
+      .digest('hex');
+    const providedHex = hmacHeader.replace(/^sha256=/i, '');
+    const expectedBuf = Buffer.from(expectedHex, 'utf8');
+    const providedBuf = Buffer.from(providedHex, 'utf8');
+    if (expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+      return next();
+    }
+    return next(new ForbiddenError('Tanda tangan webhook WAHA tidak valid.'));
+  }
+
+  const secretHeader = req.headers['x-webhook-secret'];
+  if (secretHeader && typeof secretHeader === 'string') {
+    const expectedBuf = Buffer.from(env.wahaWebhookSecret, 'utf8');
+    const providedBuf = Buffer.from(secretHeader, 'utf8');
+    if (expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+      return next();
+    }
+  }
+
+  return next(new ForbiddenError('Otorisasi webhook WAHA tidak valid atau tidak ada.'));
+}
+
+module.exports = { verifyWhatsAppSignature, verifyWahaWebhook };

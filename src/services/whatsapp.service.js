@@ -53,8 +53,8 @@ async function wahaBestEffort(path, body, headers) {
   }
 }
 
-async function sendWahaHumanLikeReply(toPhone, text) {
-  const chatId = `${toWhatsAppId(toPhone)}@c.us`;
+async function sendWahaHumanLikeReply(toPhone, text, options = {}) {
+  const chatId = options.replyChatId || `${toWhatsAppId(toPhone)}@c.us`;
   const headers = { 'Content-Type': 'application/json' };
   if (env.wahaApiKey) {
     headers['X-Api-Key'] = env.wahaApiKey;
@@ -97,7 +97,7 @@ async function sendWhatsAppReply(toPhone, text, requestId, options = {}) {
   }
 
   if (env.wahaBaseUrl) {
-    return sendWahaHumanLikeReply(toPhone, text);
+    return sendWahaHumanLikeReply(toPhone, text, options);
   }
 
   if (!env.whatsappToken || !env.whatsappPhoneNumberId) {
@@ -259,7 +259,7 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
         sentAt: new Date(),
       },
     });
-    await sendWhatsAppReply(phoneE164, reply, requestId);
+    await sendWhatsAppReply(phoneE164, reply, requestId, { replyChatId: msg.replyChatId });
     return;
   }
 
@@ -319,7 +319,7 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
         sentAt: new Date(),
       },
     });
-    await sendWhatsAppReply(phoneE164, fallbackReply, requestId);
+    await sendWhatsAppReply(phoneE164, fallbackReply, requestId, { replyChatId: msg.replyChatId });
     return;
   }
 
@@ -510,7 +510,10 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
     },
   });
 
-  await sendWhatsAppReply(phoneE164, finalReply, requestId, { lastActiveAt: session.lastActiveAt });
+  await sendWhatsAppReply(phoneE164, finalReply, requestId, {
+    lastActiveAt: session.lastActiveAt,
+    replyChatId: msg.replyChatId,
+  });
 }
 
 /**
@@ -528,11 +531,13 @@ function extractMessagesFromWahaWebhook(body) {
   }
 
   const cleanPhone = fromStr.replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '');
+  const replyChatId = fromStr.endsWith('@lid') ? fromStr : `${cleanPhone}@c.us`;
   const textBody = typeof p.body === 'string' ? p.body : '';
   return [
     {
       id: String(p.id),
       from: cleanPhone,
+      replyChatId,
       type: textBody ? 'text' : p.hasMedia ? 'media' : 'unknown',
       text: { body: textBody },
     },

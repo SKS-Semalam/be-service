@@ -21,8 +21,30 @@ describe('WAHA Webhook Extractor & Anti-Ban Guards', () => {
     expect(msgs[0]).toEqual({
       id: 'true_6281234561234@c.us_3EB0123',
       from: '6281234561234',
+      replyChatId: '6281234561234@c.us',
       type: 'text',
       text: { body: 'Halo min mau kirim barang ke Korea' },
+    });
+  });
+
+  it('preserves @lid JID in replyChatId while keeping stripped from for E.164 storage', () => {
+    const msgs = extractMessagesFromWahaWebhook({
+      event: 'message',
+      session: 'WA_TESTING',
+      payload: {
+        id: 'false_41833182847211@lid_3EB0456',
+        from: '41833182847211@lid',
+        fromMe: false,
+        body: 'Halo kak',
+      },
+    });
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toEqual({
+      id: 'false_41833182847211@lid_3EB0456',
+      from: '41833182847211',
+      replyChatId: '41833182847211@lid',
+      type: 'text',
+      text: { body: 'Halo kak' },
     });
   });
 

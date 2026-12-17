@@ -230,12 +230,12 @@ function formatAdminEscalationSuffix() {
 function formatConfirmationSummary(savedItems) {
   const lines = savedItems.map(
     (item, idx) =>
-      `${idx + 1}. ${item.namaBarang} · ${item.jumlah} ${item.satuan} · ± Rp${Number(item.estimasiNilai).toLocaleString('id-ID')}`
+      `${idx + 1}. ${item.namaBarang} (${item.jumlah} ${item.satuan}, ± Rp${Number(item.estimasiNilai).toLocaleString('id-ID')})`
   );
   return (
-    'Data barang Anda sudah kami catat dan menunggu validasi admin:\n' +
+    'Ringkasan pesanan yang sudah masuk:\n' +
     lines.join('\n') +
-    '\nKami akan menghubungi Anda jika ada yang perlu diperjelas.'
+    '\n\nTim admin kami cek dulu ya Kak, nanti langsung dikabari kalau sudah oke atau ada yang perlu dikonfirmasi.'
   );
 }
 

@@ -1,5 +1,6 @@
 // Prisma v6 Schema for GO Saudagar Back-End (Supabase PostgreSQL)
-// Aligned with docs/dokumen-tim/schema.sql and API_CONTRACT.md v1.2
+// Normalized 9-table schema (3NF): orders split into order_shippers, order_consignees,
+// order_customs_metadata, and structured chat_messages linked to orders & sessions.
 
 generator client {
   provider = "prisma-client-js"
@@ -12,15 +13,15 @@ datasource db {
 }
 
 model AdminUser {
-  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  username      String    @unique @db.VarChar(50)
-  passwordHash  String    @map("password_hash") @db.Text
-  isActive      Boolean   @default(true) @map("is_active")
-  lastLoginAt   DateTime? @map("last_login_at") @db.Timestamptz(6)
-  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  username     String    @unique @db.VarChar(50)
+  passwordHash String    @map("password_hash") @db.Text
+  isActive     Boolean   @default(true) @map("is_active")
+  lastLoginAt  DateTime? @map("last_login_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  approvedItems Item[]    @relation("ApprovedByAdmin")
+  approvedItems Item[] @relation("ApprovedByAdmin")
 
   @@map("admin_users")
 }
@@ -41,42 +42,123 @@ model Session {
 }
 
 model ChatMessage {
-  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  sessionId String   @map("session_id") @db.Uuid
-  direction String   @db.VarChar(3)
-  text      String   @db.Text
-  wamid     String?  @unique @db.VarChar(255)
-  intent    String?  @db.VarChar(20)
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId   String?   @map("session_id") @db.Uuid
+  orderId     String?   @map("order_id") @db.Uuid
+  direction   String    @db.VarChar(3)
+  senderRole  String    @default("customer") @map("sender_role") @db.VarChar(12)
+  messageType String    @default("text") @map("message_type") @db.VarChar(16)
+  text        String    @db.Text
+  wamid       String?   @unique @db.VarChar(255)
+  intent      String?   @db.VarChar(20)
+  metadata    Json      @default("{}") @db.JsonB
+  sentAt      DateTime? @map("sent_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  session Session? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  order   Order?   @relation(fields: [orderId], references: [id], onDelete: SetNull)
 
   @@index([sessionId, createdAt(sort: Desc)], map: "idx_chat_messages_session_created")
+  @@index([orderId, sentAt(sort: Asc), createdAt(sort: Asc)], map: "idx_chat_messages_order_sent")
   @@map("chat_messages")
 }
 
 model Order {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId         String?  @map("session_id") @db.Uuid
+  externalSessionId String?  @map("external_session_id") @db.VarChar(120)
+  idempotencyKey    String?  @unique @map("idempotency_key") @db.VarChar(128)
+  status            String   @default("open") @db.VarChar(10)
+
+  packageRef        String?  @map("package_ref") @db.VarChar(50)
+  hawb              String?  @db.VarChar(64)
+  grossWeightKg     Decimal? @map("gross_weight_kg") @db.Decimal(10, 2)
+  currency          String   @default("IDR") @db.Char(3)
+  itemSummary       String?  @map("item_summary") @db.Text
+  notes             String?  @db.Text
+
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  session         Session?              @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  shipper         OrderShipper?
+  consignee       OrderConsignee?
+  customsMetadata OrderCustomsMetadata?
+  chatMessages    ChatMessage[]
+  items           Item[]
+
+  @@index([sessionId, createdAt(sort: Desc)], map: "idx_orders_session")
+  @@index([externalSessionId], map: "idx_orders_external_session")
+  @@index([hawb], map: "idx_orders_hawb")
+  @@index([status, createdAt(sort: Desc)], map: "idx_orders_status_created")
+  @@map("orders")
+}
+
+model OrderShipper {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  sessionId String   @map("session_id") @db.Uuid
-  status    String   @default("open") @db.VarChar(10)
+  orderId   String   @unique @map("order_id") @db.Uuid
+  name      String?  @db.VarChar(120)
+  address   String?  @db.Text
+  phone     String?  @db.VarChar(30)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
-  items   Item[]
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
 
-  @@index([sessionId, createdAt(sort: Desc)], map: "idx_orders_session")
-  @@map("orders")
+  @@map("order_shippers")
+}
+
+model OrderConsignee {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId       String   @unique @map("order_id") @db.Uuid
+  name          String?  @db.VarChar(120)
+  address       String?  @db.Text
+  phone         String?  @db.VarChar(30)
+  postalCode    String?  @map("postal_code") @db.VarChar(20)
+  koreanName    String?  @map("korean_name") @db.VarChar(120)
+  koreanAddress String?  @map("korean_address") @db.Text
+  pccc          String?  @db.VarChar(20)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@map("order_consignees")
+}
+
+model OrderCustomsMetadata {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId             String   @unique @map("order_id") @db.Uuid
+  ecommerceType       String?  @map("ecommerce_type") @db.Char(1)
+  forwarderCode       String?  @map("forwarder_code") @db.VarChar(40)
+  accountCode         String?  @map("account_code") @db.VarChar(40)
+  productUrl          String?  @map("product_url") @db.Text
+  overseasSellerCode  String?  @map("overseas_seller_code") @db.VarChar(40)
+  overseasSellerName  String?  @map("overseas_seller_name") @db.VarChar(120)
+  purchasingAgentCode String?  @map("purchasing_agent_code") @db.VarChar(40)
+  purchasingAgentName String?  @map("purchasing_agent_name") @db.VarChar(120)
+  marketplaceCode     String?  @map("marketplace_code") @db.VarChar(40)
+  marketplaceName     String?  @map("marketplace_name") @db.VarChar(120)
+  externalOrderNumber String?  @map("external_order_number") @db.VarChar(64)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@map("order_customs_metadata")
 }
 
 model Item {
   id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   orderId          String?   @map("order_id") @db.Uuid
+  itemPosition     Int?      @map("item_position")
   namaBarang       String    @map("nama_barang") @db.VarChar(120)
   kategori         String    @db.VarChar(60)
+  brandInfo        String?   @map("brand_info") @db.VarChar(120)
   jumlah           Int
-  satuan           String    @db.VarChar(10)
+  satuan           String    @db.VarChar(15)
   estimasiNilai    BigInt    @map("estimasi_nilai")
+  declaredValue    Decimal?  @map("declared_value") @db.Decimal(12, 2)
   negaraTujuan     String?   @map("negara_tujuan") @db.Char(2)
   catatanAdmin     String?   @map("catatan_admin") @db.VarChar(500)
 
@@ -87,7 +169,7 @@ model Item {
   isDangerous      Boolean   @default(false) @map("is_dangerous")
 
   status           String    @default("pending") @db.VarChar(10)
-  source           String    @db.VarChar(10)
+  source           String    @db.VarChar(15)
   originalMessage  String?   @map("original_message") @db.Text
   approvedBy       String?   @map("approved_by") @db.Uuid
   approvedAt       DateTime? @map("approved_at") @db.Timestamptz(6)
@@ -102,6 +184,7 @@ model Item {
   @@index([status, createdAt(sort: Desc)], map: "idx_items_status_created")
   @@index([riskLevel, status], map: "idx_items_risk_status")
   @@index([orderId], map: "idx_items_order")
+  @@index([orderId, itemPosition], map: "idx_items_order_position")
   @@map("items")
 }
 

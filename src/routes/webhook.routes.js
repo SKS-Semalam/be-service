@@ -1,13 +1,23 @@
+const crypto = require('crypto');
 const express = require('express');
 const { env } = require('../config/env');
-const { verifyWhatsAppSignature } = require('../middlewares/webhookAuth');
+const { verifyWhatsAppSignature, verifyWahaWebhook } = require('../middlewares/webhookAuth');
 const {
   extractMessagesFromWebhook,
+  extractMessagesFromWahaWebhook,
   persistIncomingMessage,
   processIncomingMessage,
 } = require('../services/whatsapp.service');
 
 const router = express.Router();
+
+function verifyTokenTimingSafe(provided, expected) {
+  if (typeof provided !== 'string' || !expected) return false;
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
 
 /**
  * GET /webhook/whatsapp
@@ -20,8 +30,7 @@ router.get('/whatsapp', (req, res) => {
 
   if (
     mode === 'subscribe' &&
-    env.whatsappVerifyToken &&
-    token === env.whatsappVerifyToken &&
+    verifyTokenTimingSafe(token, env.whatsappVerifyToken) &&
     challenge !== undefined
   ) {
     return res.status(200).send(String(challenge));
@@ -60,6 +69,33 @@ router.post('/whatsapp', verifyWhatsAppSignature, async (req, res) => {
     setImmediate(() => {
       processIncomingMessage(item).catch((err) => {
         console.error(`[${item.requestId || 'wa'}] Async orchestration error:`, err);
+      });
+    });
+  }
+});
+
+/**
+ * POST /webhook/waha
+ * Receives WAHA (WhatsApp HTTP API) message events, persists idempotently,
+ * replies 200 immediately, and runs AI/ML orchestration asynchronously.
+ */
+router.post('/waha', verifyWahaWebhook, async (req, res) => {
+  const messages = extractMessagesFromWahaWebhook(req.body);
+  const toProcess = [];
+
+  for (const msg of messages) {
+    const persisted = await persistIncomingMessage(msg);
+    if (!persisted.isDuplicate && persisted.chatMessage) {
+      toProcess.push({ ...persisted, msg, requestId: req.requestId });
+    }
+  }
+
+  res.status(200).json({ status: 'received', queued: toProcess.length });
+
+  for (const item of toProcess) {
+    setImmediate(() => {
+      processIncomingMessage(item).catch((err) => {
+        console.error(`[${item.requestId || 'waha'}] Async orchestration error:`, err);
       });
     });
   }

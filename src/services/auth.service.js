@@ -4,6 +4,9 @@ const { prisma } = require('../config/prisma');
 const { env } = require('../config/env');
 const { InvalidCredentialsError } = require('../utils/errors');
 
+// Constant-time mitigation hash when username does not exist or is inactive
+const DUMMY_PASSWORD_HASH = '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
+
 /**
  * Authenticates an admin user and issues a signed JWT.
  *
@@ -16,6 +19,7 @@ async function loginAdmin(username, password) {
   });
 
   if (!admin || !admin.isActive) {
+    await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
     throw new InvalidCredentialsError();
   }
 

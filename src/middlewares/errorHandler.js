@@ -1,5 +1,6 @@
 const { ZodError } = require('zod');
 const { AppError } = require('../utils/errors');
+const { isTransientDbError } = require('../config/prisma');
 
 /**
  * Formats ZodError issues into API_CONTRACT.md section 2.3 details array.
@@ -57,6 +58,47 @@ function errorHandler(err, req, res, next) {
       payload.details = err.details;
     }
     return res.status(err.statusCode).json({ error: payload });
+  }
+
+  // Prisma known request errors (e.g. unique/FK/not-found race conditions)
+  if (err && typeof err.code === 'string') {
+    if (err.code === 'P2002') {
+      return res.status(409).json({
+        error: {
+          code: 'CONFLICT',
+          message: 'Data duplikat melanggar batasan unik.',
+          request_id: requestId,
+        },
+      });
+    }
+    if (err.code === 'P2003') {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_REFERENCE',
+          message: 'Referensi relasi data tidak valid.',
+          request_id: requestId,
+        },
+      });
+    }
+    if (err.code === 'P2025') {
+      return res.status(404).json({
+        error: {
+          code: 'NOT_FOUND',
+          message: 'Data tidak ditemukan.',
+          request_id: requestId,
+        },
+      });
+    }
+  }
+
+  if (isTransientDbError(err)) {
+    return res.status(503).json({
+      error: {
+        code: 'DATABASE_UNAVAILABLE',
+        message: 'Koneksi database sedang sibuk atau belum siap. Silakan coba lagi sebentar lagi.',
+        request_id: requestId,
+      },
+    });
   }
 
   // Unexpected internal error: log full context server-side, return safe message

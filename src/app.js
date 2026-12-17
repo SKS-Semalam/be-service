@@ -12,6 +12,7 @@ const { swaggerSpec } = require('./docs/swagger');
 const healthRoutes = require('./routes/health.routes');
 const authRoutes = require('./routes/auth.routes');
 const itemsRoutes = require('./routes/items.routes');
+const ordersRoutes = require('./routes/orders.routes');
 const exportRoutes = require('./routes/export.routes');
 const webhookRoutes = require('./routes/webhook.routes');
 
@@ -73,6 +74,7 @@ function createApp() {
   apiRouter.use('/health', healthRoutes);
   apiRouter.use('/auth', authRoutes);
   apiRouter.use('/items', itemsRoutes);
+  apiRouter.use('/orders', ordersRoutes);
   apiRouter.use('/export', exportRoutes);
 
   app.use(env.apiPrefix, apiRouter);

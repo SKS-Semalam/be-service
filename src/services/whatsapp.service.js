@@ -4,11 +4,102 @@ const { env } = require('../config/env');
 const { toE164, toWhatsAppId, maskPhone } = require('../utils/phone');
 const { withRetry } = require('../utils/retry');
 const { callChat, predictRisk } = require('./ai.service');
+const { syncOrderItemSummary } = require('./orders.service');
+const { SATUAN_VALUES } = require('../validators/items.validator');
+
+const _WA_24H_WINDOW_MS = 24 * 60 * 60 * 1000;
+const _chatSendQueues = new Map();
+
+function sleep(ms) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function computeHumanTypingDelayMs(text) {
+  if (env.nodeEnv === 'test') return 0;
+  const minMs = Math.max(500, env.wahaMinTypingMs || 1500);
+  const maxMs = Math.max(minMs, env.wahaMaxTypingMs || 3800);
+  const lenFactor = Math.min(1200, Math.round(String(text || '').length * 12));
+  const jitter = Math.floor(Math.random() * (maxMs - minMs + 1));
+  return Math.min(maxMs + 1200, minMs + jitter + Math.round(lenFactor * 0.4));
+}
+
+function isWithin24HourWindow(lastActiveAt) {
+  if (!lastActiveAt) return true;
+  const ts = lastActiveAt instanceof Date ? lastActiveAt.getTime() : Date.parse(String(lastActiveAt));
+  if (Number.isNaN(ts)) return true;
+  return Date.now() - ts <= _WA_24H_WINDOW_MS;
+}
+
+function enqueuePerChat(chatId, taskFn) {
+  const prev = _chatSendQueues.get(chatId) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(taskFn)
+    .finally(() => {
+      if (_chatSendQueues.get(chatId) === next) {
+        _chatSendQueues.delete(chatId);
+      }
+    });
+  _chatSendQueues.set(chatId, next);
+  return next;
+}
+
+async function wahaBestEffort(path, body, headers) {
+  try {
+    await axios.post(`${env.wahaBaseUrl}${path}`, body, { timeout: 5000, headers });
+  } catch {
+    // Best-effort typing/seen indicators must never block message delivery
+  }
+}
+
+async function sendWahaHumanLikeReply(toPhone, text, options = {}) {
+  const chatId = options.replyChatId || `${toWhatsAppId(toPhone)}@c.us`;
+  const headers = { 'Content-Type': 'application/json' };
+  if (env.wahaApiKey) {
+    headers['X-Api-Key'] = env.wahaApiKey;
+  }
+
+  return enqueuePerChat(chatId, async () => {
+    await wahaBestEffort('/api/sendSeen', { session: env.wahaSession, chatId }, headers);
+    await wahaBestEffort('/api/startTyping', { session: env.wahaSession, chatId }, headers);
+    await sleep(computeHumanTypingDelayMs(text));
+    await wahaBestEffort('/api/stopTyping', { session: env.wahaSession, chatId }, headers);
+
+    return withRetry(
+      async () => {
+        const response = await axios.post(
+          `${env.wahaBaseUrl}/api/sendText`,
+          { session: env.wahaSession, chatId, text },
+          { timeout: 10000, headers }
+        );
+        return response.data;
+      },
+      {
+        delaysMs: [1000, 2000],
+        shouldRetry: (err) => {
+          if (!axios.isAxiosError(err)) return false;
+          if (!err.response) return true;
+          return err.response.status >= 500 || err.response.status === 429;
+        },
+      }
+    );
+  });
+}
 
 /**
- * Sends a text reply via Meta WhatsApp Cloud API (10s timeout, 2x retry).
+ * Sends a text reply via WAHA (with anti-ban typing & pacing) or Meta WhatsApp Cloud API (10s timeout, 2x retry).
  */
-async function sendWhatsAppReply(toPhone, text, requestId) {
+async function sendWhatsAppReply(toPhone, text, requestId, options = {}) {
+  if (options.lastActiveAt && !isWithin24HourWindow(options.lastActiveAt)) {
+    console.warn(`[${requestId || 'wa'}] Outside 24h customer window; skipping free-form reply to ${maskPhone(toPhone)}`);
+    return { skipped: true, reason: 'OUTSIDE_24H_WINDOW' };
+  }
+
+  if (env.wahaBaseUrl) {
+    return sendWahaHumanLikeReply(toPhone, text, options);
+  }
+
   if (!env.whatsappToken || !env.whatsappPhoneNumberId) {
     console.info(`[${requestId || 'wa'}] WhatsApp credentials not set; skipping send to ${maskPhone(toPhone)}`);
     return { skipped: true };
@@ -66,6 +157,13 @@ function extractMessagesFromWebhook(body) {
   return results;
 }
 
+function resolveMessageType(rawType) {
+  if (rawType === 'text' || rawType === 'image' || rawType === 'document') {
+    return rawType;
+  }
+  return 'other';
+}
+
 /**
  * Persists incoming WhatsApp message idempotently BEFORE returning 200 to Meta.
  * Returns { session, chatMessage, isDuplicate }.
@@ -74,6 +172,7 @@ async function persistIncomingMessage(msg) {
   const phoneE164 = toE164(msg.from);
   const textBody =
     msg.type === 'text' ? (msg.text?.body || '').slice(0, 2000) : `[non-text:${msg.type || 'unknown'}]`;
+  const messageType = resolveMessageType(msg.type);
 
   const session = await prisma.session.upsert({
     where: { phoneNumber: phoneE164 },
@@ -90,8 +189,11 @@ async function persistIncomingMessage(msg) {
       data: {
         sessionId: session.id,
         direction: 'in',
+        senderRole: 'customer',
+        messageType,
         text: textBody,
         wamid: msg.id,
+        sentAt: new Date(),
       },
     });
     return { session, chatMessage, isDuplicate: false };
@@ -147,9 +249,17 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
     const reply =
       'Maaf, saat ini layanan kami hanya mendukung pesan teks. Silakan kirim detail barang kiriman Anda dalam bentuk teks ya.';
     await prisma.chatMessage.create({
-      data: { sessionId: session.id, direction: 'out', text: reply, intent: 'other' },
+      data: {
+        sessionId: session.id,
+        direction: 'out',
+        senderRole: 'bot',
+        messageType: 'text',
+        text: reply,
+        intent: 'other',
+        sentAt: new Date(),
+      },
     });
-    await sendWhatsAppReply(phoneE164, reply, requestId);
+    await sendWhatsAppReply(phoneE164, reply, requestId, { replyChatId: msg.replyChatId });
     return;
   }
 
@@ -199,9 +309,17 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
     const fallbackReply = `Maaf, layanan sedang sibuk. Silakan coba lagi sebentar lagi${adminInfo}.`;
 
     await prisma.chatMessage.create({
-      data: { sessionId: session.id, direction: 'out', text: fallbackReply, intent: 'other' },
+      data: {
+        sessionId: session.id,
+        direction: 'out',
+        senderRole: 'bot',
+        messageType: 'text',
+        text: fallbackReply,
+        intent: 'other',
+        sentAt: new Date(),
+      },
     });
-    await sendWhatsAppReply(phoneE164, fallbackReply, requestId);
+    await sendWhatsAppReply(phoneE164, fallbackReply, requestId, { replyChatId: msg.replyChatId });
     return;
   }
 
@@ -231,6 +349,7 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
   const missingFields = Array.isArray(chatRes.missing_fields) ? chatRes.missing_fields : [];
   const extractedItems = Array.isArray(chatRes.extracted_items) ? chatRes.extracted_items : [];
   let hasHighRiskItem = false;
+  let linkedOrderId = null;
 
   if (missingFields.length > 0) {
     // Incomplete order: store partial_items in session, do NOT save to items table
@@ -248,14 +367,23 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
     });
 
     const order = await getOrCreateOpenOrder(session.id);
+    linkedOrderId = order.id;
     const savedItems = [];
 
     for (const rawItem of extractedItems) {
+      const normalizedCountry =
+        typeof rawItem.negara_tujuan === 'string'
+          ? rawItem.negara_tujuan.trim().toUpperCase()
+          : '';
+      const negaraTujuan = /^[A-Z]{2}$/.test(normalizedCountry) ? normalizedCountry : null;
+      const normalizedUnit = String(rawItem.satuan || '').trim().toLowerCase();
+      const satuan = SATUAN_VALUES.includes(normalizedUnit) ? normalizedUnit : 'pcs';
+
       const risk = await predictRisk(
         {
           nama_barang: rawItem.nama_barang,
           kategori: rawItem.kategori,
-          negara_tujuan: rawItem.negara_tujuan || null,
+          negara_tujuan: negaraTujuan,
         },
         requestId
       );
@@ -267,13 +395,12 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
         data: {
           orderId: order.id,
           namaBarang: String(rawItem.nama_barang).slice(0, 120),
-          kategori: String(rawItem.kategori).slice(0, 60),
+          kategori: String(rawItem.kategori || 'Umum').slice(0, 60),
+          brandInfo: rawItem.brand_info ? String(rawItem.brand_info).slice(0, 120) : null,
           jumlah: Math.max(1, parseInt(rawItem.jumlah, 10) || 1),
-          satuan: ['pcs', 'kg', 'box', 'pasang', 'lainnya'].includes(rawItem.satuan)
-            ? rawItem.satuan
-            : 'pcs',
+          satuan,
           estimasiNilai: BigInt(Math.max(0, Math.round(Number(rawItem.estimasi_nilai) || 0))),
-          negaraTujuan: rawItem.negara_tujuan || null,
+          negaraTujuan,
           riskLevel: risk ? risk.risk_level : null,
           riskScore: risk ? risk.risk_score : null,
           riskReason: risk ? (risk.reason ?? null) : null,
@@ -287,6 +414,78 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
       savedItems.push(created);
     }
 
+    const firstItem = extractedItems[0] || {};
+    const weightSum = extractedItems.reduce((acc, it) => {
+      const w = Number(it.berat_kg);
+      return Number.isFinite(w) && w > 0 ? acc + w : acc;
+    }, 0);
+
+    const erdUpdates = [
+      syncOrderItemSummary(order.id),
+      prisma.chatMessage.update({
+        where: { id: chatMessage.id },
+        data: { orderId: order.id },
+      }),
+    ];
+
+    if (weightSum > 0) {
+      erdUpdates.push(
+        prisma.order.update({
+          where: { id: order.id },
+          data: { grossWeightKg: Number(weightSum.toFixed(2)) },
+        })
+      );
+    }
+
+    if (firstItem.nama_pengirim || firstItem.alamat_pengirim || firstItem.no_telp_pengirim) {
+      erdUpdates.push(
+        prisma.orderShipper.upsert({
+          where: { orderId: order.id },
+          update: {
+            name: firstItem.nama_pengirim ? String(firstItem.nama_pengirim).slice(0, 120) : undefined,
+            address: firstItem.alamat_pengirim ? String(firstItem.alamat_pengirim) : undefined,
+            phone: firstItem.no_telp_pengirim ? String(firstItem.no_telp_pengirim).slice(0, 30) : undefined,
+          },
+          create: {
+            orderId: order.id,
+            name: firstItem.nama_pengirim ? String(firstItem.nama_pengirim).slice(0, 120) : null,
+            address: firstItem.alamat_pengirim ? String(firstItem.alamat_pengirim) : null,
+            phone: firstItem.no_telp_pengirim ? String(firstItem.no_telp_pengirim).slice(0, 30) : null,
+          },
+        })
+      );
+    }
+
+    if (
+      firstItem.nama_penerima ||
+      firstItem.alamat_tujuan ||
+      firstItem.no_telp_penerima ||
+      firstItem.kode_pos_penerima ||
+      firstItem.pccc
+    ) {
+      erdUpdates.push(
+        prisma.orderConsignee.upsert({
+          where: { orderId: order.id },
+          update: {
+            name: firstItem.nama_penerima ? String(firstItem.nama_penerima).slice(0, 120) : undefined,
+            address: firstItem.alamat_tujuan ? String(firstItem.alamat_tujuan) : undefined,
+            phone: firstItem.no_telp_penerima ? String(firstItem.no_telp_penerima).slice(0, 30) : undefined,
+            postalCode: firstItem.kode_pos_penerima ? String(firstItem.kode_pos_penerima).slice(0, 20) : undefined,
+            pccc: firstItem.pccc ? String(firstItem.pccc).slice(0, 20) : undefined,
+          },
+          create: {
+            orderId: order.id,
+            name: firstItem.nama_penerima ? String(firstItem.nama_penerima).slice(0, 120) : null,
+            address: firstItem.alamat_tujuan ? String(firstItem.alamat_tujuan) : null,
+            phone: firstItem.no_telp_penerima ? String(firstItem.no_telp_penerima).slice(0, 30) : null,
+            postalCode: firstItem.kode_pos_penerima ? String(firstItem.kode_pos_penerima).slice(0, 20) : null,
+            pccc: firstItem.pccc ? String(firstItem.pccc).slice(0, 20) : null,
+          },
+        })
+      );
+    }
+
+    await Promise.all(erdUpdates);
     finalReply = `${finalReply}\n\n${formatConfirmationSummary(savedItems)}`;
   }
 
@@ -301,18 +500,55 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
   await prisma.chatMessage.create({
     data: {
       sessionId: session.id,
+      orderId: linkedOrderId,
       direction: 'out',
+      senderRole: 'bot',
+      messageType: 'text',
       text: finalReply,
       intent: chatRes.intent || 'other',
+      sentAt: new Date(),
     },
   });
 
-  await sendWhatsAppReply(phoneE164, finalReply, requestId);
+  await sendWhatsAppReply(phoneE164, finalReply, requestId, {
+    lastActiveAt: session.lastActiveAt,
+    replyChatId: msg.replyChatId,
+  });
+}
+
+/**
+ * Extracts incoming 1-on-1 message objects from a WAHA webhook payload.
+ * Ignores non-message events, self-sent messages (fromMe), groups, broadcasts, and newsletters.
+ */
+function extractMessagesFromWahaWebhook(body) {
+  if (!body || body.event !== 'message' || !body.payload) return [];
+  const p = body.payload;
+  if (p.fromMe === true || !p.id || !p.from) return [];
+
+  const fromStr = String(p.from);
+  if (fromStr.endsWith('@g.us') || fromStr === 'status@broadcast' || fromStr.endsWith('@newsletter')) {
+    return [];
+  }
+
+  const cleanPhone = fromStr.replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '');
+  const replyChatId = fromStr.endsWith('@lid') ? fromStr : `${cleanPhone}@c.us`;
+  const textBody = typeof p.body === 'string' ? p.body : '';
+  return [
+    {
+      id: String(p.id),
+      from: cleanPhone,
+      replyChatId,
+      type: textBody ? 'text' : p.hasMedia ? 'media' : 'unknown',
+      text: { body: textBody },
+    },
+  ];
 }
 
 module.exports = {
   sendWhatsAppReply,
   extractMessagesFromWebhook,
+  extractMessagesFromWahaWebhook,
+  isWithin24HourWindow,
   persistIncomingMessage,
   processIncomingMessage,
 };

@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+node_modules
+npm-debug.log*
+tests
+coverage
+.DS_Store
+.vscode
+.idea

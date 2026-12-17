@@ -6,8 +6,8 @@ node_modules/
 .env.local
 .env.*.local
 .agents/
-docs/
-docs asah/
+/docs/
+/docs asah/
 
 
 # Logs

@@ -3,6 +3,7 @@ import { describe, it, expect, vi } from 'vitest';
 const { toE164, toWhatsAppId, maskPhone } = require('../../src/utils/phone');
 const { withRetry } = require('../../src/utils/retry');
 const { mockChatResponse, mockPredictRisk } = require('../../src/services/ai.service');
+const { isTransientDbError, withTransientDbRetry } = require('../../src/config/prisma');
 
 describe('Phone utilities', () => {
   it('normalizes Meta phone without + to E.164', () => {
@@ -76,5 +77,27 @@ describe('AI Mock Responses (API_CONTRACT section 6 & 11)', () => {
     const risk = mockPredictRisk({ nama_barang: 'Power bank lithium 20000mAh', kategori: 'Elektronik' });
     expect(risk.risk_level).toBe('high');
     expect(risk.is_dangerous).toBe(true);
+  });
+});
+
+describe('Transient DB resilience helpers', () => {
+  it('identifies transient Prisma errors (P1001, P1017, PrismaClientInitializationError) vs P2002', () => {
+    expect(isTransientDbError({ code: 'P1001' })).toBe(true);
+    expect(isTransientDbError({ code: 'P1017' })).toBe(true);
+    expect(isTransientDbError({ name: 'PrismaClientInitializationError' })).toBe(true);
+    expect(isTransientDbError({ code: 'P2002' })).toBe(false);
+    expect(isTransientDbError(null)).toBe(false);
+  });
+
+  it('retries transient P1001 errors and stops immediately on P2002', async () => {
+    const p1001 = Object.assign(new Error('DB unreachable'), { code: 'P1001' });
+    const okFn = vi.fn().mockRejectedValueOnce(p1001).mockResolvedValueOnce('connected');
+    await expect(withTransientDbRetry(okFn, [1])).resolves.toBe('connected');
+    expect(okFn).toHaveBeenCalledTimes(2);
+
+    const p2002 = Object.assign(new Error('Duplicate'), { code: 'P2002' });
+    const failFn = vi.fn().mockRejectedValueOnce(p2002);
+    await expect(withTransientDbRetry(failFn, [1])).rejects.toThrow('Duplicate');
+    expect(failFn).toHaveBeenCalledTimes(1);
   });
 });

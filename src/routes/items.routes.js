@@ -1,9 +1,11 @@
 const express = require('express');
 const { requireAuth } = require('../middlewares/auth');
+const { requireAuthOrInternalKey } = require('../middlewares/internalAuth');
 const { apiLimiter } = require('../middlewares/rateLimiter');
 const {
   uuidSchema,
   itemBodySchema,
+  updateItemBodySchema,
   listItemsQuerySchema,
   approveItemBodySchema,
 } = require('../validators/items.validator');
@@ -18,12 +20,12 @@ const {
 
 const router = express.Router();
 
-router.use(requireAuth, apiLimiter);
+router.use(apiLimiter);
 
 /**
  * GET /api/v1/items
  */
-router.get('/', async (req, res) => {
+router.get('/', requireAuthOrInternalKey, async (req, res) => {
   const query = listItemsQuerySchema.parse(req.query);
   const result = await listItems(query);
   res.status(200).json(result);
@@ -32,7 +34,7 @@ router.get('/', async (req, res) => {
 /**
  * GET /api/v1/items/:id
  */
-router.get('/:id', async (req, res) => {
+router.get('/:id', requireAuthOrInternalKey, async (req, res) => {
   const id = uuidSchema.parse(req.params.id);
   const item = await getItemById(id);
   res.status(200).json({ data: item });
@@ -41,26 +43,39 @@ router.get('/:id', async (req, res) => {
 /**
  * POST /api/v1/items
  */
-router.post('/', async (req, res) => {
+router.post('/', requireAuthOrInternalKey, async (req, res) => {
   const body = itemBodySchema.parse(req.body);
-  const item = await createManualItem(body, req.requestId);
+  const item = await createManualItem(body, {
+    authType: req.auth?.type || 'admin',
+    requestId: req.requestId,
+  });
   res.status(201).json({ data: item });
 });
+
+async function handleUpdateItem(req, res) {
+  const id = uuidSchema.parse(req.params.id);
+  const body = updateItemBodySchema.parse(req.body);
+  const item = await updateItem(id, body, {
+    authType: req.auth?.type || 'admin',
+    requestId: req.requestId,
+  });
+  res.status(200).json({ data: item });
+}
 
 /**
  * PUT /api/v1/items/:id
  */
-router.put('/:id', async (req, res) => {
-  const id = uuidSchema.parse(req.params.id);
-  const body = itemBodySchema.parse(req.body);
-  const item = await updateItem(id, body, req.requestId);
-  res.status(200).json({ data: item });
-});
+router.put('/:id', requireAuthOrInternalKey, handleUpdateItem);
+
+/**
+ * PATCH /api/v1/items/:id
+ */
+router.patch('/:id', requireAuthOrInternalKey, handleUpdateItem);
 
 /**
  * DELETE /api/v1/items/:id
  */
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', requireAuth, async (req, res) => {
   const id = uuidSchema.parse(req.params.id);
   await softDeleteItem(id);
   res.status(204).send();
@@ -69,7 +84,7 @@ router.delete('/:id', async (req, res) => {
 /**
  * POST /api/v1/items/:id/approve
  */
-router.post('/:id/approve', async (req, res) => {
+router.post('/:id/approve', requireAuth, async (req, res) => {
   const id = uuidSchema.parse(req.params.id);
   const body = approveItemBodySchema.parse(req.body ?? {});
   const item = await approveItem(id, req.user?.id, body.confirm_high_risk);

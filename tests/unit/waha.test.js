@@ -1,11 +1,16 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
+const axios = require('axios');
 const { env } = require('../../src/config/env');
 const {
   extractMessagesFromWahaWebhook,
   isWithin24HourWindow,
   normalizeAdminWaDigits,
   formatAdminEscalationSuffix,
+  sendWhatsAppReply,
+  markChatInFlight,
+  releaseChatInFlight,
+  isChatStacked,
 } = require('../../src/services/whatsapp.service');
 
 describe('WAHA Webhook Extractor & Anti-Ban Guards', () => {
@@ -109,6 +114,59 @@ describe('WAHA Webhook Extractor & Anti-Ban Guards', () => {
       expect(formatAdminEscalationSuffix()).toContain('Tim admin kami akan segera menghubungi Anda.');
     } finally {
       env.adminWhatsappNumber = prev;
+    }
+  });
+
+  it('adds reply_to only when multiple messages are stacked in flight for the same chat', async () => {
+    const prevBase = env.wahaBaseUrl;
+    const prevSession = env.wahaSession;
+    const chatKey = '6281234561234@c.us';
+    const postSpy = vi.spyOn(axios, 'post').mockResolvedValue({ data: { id: 'sent-1' } });
+
+    try {
+      env.wahaBaseUrl = 'https://waha.example.test';
+      env.wahaSession = 'WA_TESTING';
+
+      markChatInFlight(chatKey);
+      expect(isChatStacked(chatKey)).toBe(false);
+      await sendWhatsAppReply('+6281234561234', 'Balasan tunggal', 'req-1', {
+        replyChatId: chatKey,
+        chatKey,
+        messageId: 'msg-single',
+        quoteIfStacked: true,
+      });
+
+      const singleCall = postSpy.mock.calls.find(([url]) => String(url).endsWith('/api/sendText'));
+      expect(singleCall[1]).toEqual({
+        session: 'WA_TESTING',
+        chatId: chatKey,
+        text: 'Balasan tunggal',
+      });
+
+      postSpy.mockClear();
+      markChatInFlight(chatKey);
+      expect(isChatStacked(chatKey)).toBe(true);
+      await sendWhatsAppReply('+6281234561234', 'Balasan menumpuk', 'req-2', {
+        replyChatId: chatKey,
+        chatKey,
+        messageId: 'msg-stacked-2',
+        quoteIfStacked: true,
+      });
+
+      const stackedCall = postSpy.mock.calls.find(([url]) => String(url).endsWith('/api/sendText'));
+      expect(stackedCall[1]).toEqual({
+        session: 'WA_TESTING',
+        chatId: chatKey,
+        text: 'Balasan menumpuk',
+        reply_to: 'msg-stacked-2',
+      });
+    } finally {
+      releaseChatInFlight(chatKey);
+      releaseChatInFlight(chatKey);
+      expect(isChatStacked(chatKey)).toBe(false);
+      postSpy.mockRestore();
+      env.wahaBaseUrl = prevBase;
+      env.wahaSession = prevSession;
     }
   });
 });

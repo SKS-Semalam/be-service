@@ -9,6 +9,30 @@ const { SATUAN_VALUES } = require('../validators/items.validator');
 
 const _WA_24H_WINDOW_MS = 24 * 60 * 60 * 1000;
 const _chatSendQueues = new Map();
+const _inFlightChats = new Map();
+
+function markChatInFlight(chatKey) {
+  const tracker = _inFlightChats.get(chatKey) || { count: 0, stacked: false };
+  tracker.count += 1;
+  if (tracker.count > 1) {
+    tracker.stacked = true;
+  }
+  _inFlightChats.set(chatKey, tracker);
+  return tracker;
+}
+
+function releaseChatInFlight(chatKey) {
+  const tracker = _inFlightChats.get(chatKey);
+  if (!tracker) return;
+  tracker.count -= 1;
+  if (tracker.count <= 0) {
+    _inFlightChats.delete(chatKey);
+  }
+}
+
+function isChatStacked(chatKey) {
+  return Boolean(_inFlightChats.get(chatKey)?.stacked);
+}
 
 function sleep(ms) {
   if (!ms || ms <= 0) return Promise.resolve();
@@ -68,9 +92,17 @@ async function sendWahaHumanLikeReply(toPhone, text, options = {}) {
 
     return withRetry(
       async () => {
+        const sendPayload = { session: env.wahaSession, chatId, text };
+        const quoteKey = options.chatKey || chatId;
+        const quoteId =
+          options.replyToMessageId ||
+          (options.quoteIfStacked && isChatStacked(quoteKey) ? options.messageId : undefined);
+        if (quoteId) {
+          sendPayload.reply_to = quoteId;
+        }
         const response = await axios.post(
           `${env.wahaBaseUrl}/api/sendText`,
-          { session: env.wahaSession, chatId, text },
+          sendPayload,
           { timeout: 10000, headers }
         );
         return response.data;
@@ -112,6 +144,13 @@ async function sendWhatsAppReply(toPhone, text, requestId, options = {}) {
     type: 'text',
     text: { body: text },
   };
+  const quoteKey = options.chatKey || toWhatsAppId(toPhone);
+  const quoteId =
+    options.replyToMessageId ||
+    (options.quoteIfStacked && isChatStacked(quoteKey) ? options.messageId : undefined);
+  if (quoteId) {
+    payload.context = { message_id: quoteId };
+  }
 
   return withRetry(
     async () => {
@@ -285,24 +324,32 @@ function formatConfirmationSummary(savedItems) {
  */
 async function processIncomingMessage({ session, chatMessage, msg, requestId }) {
   const phoneE164 = session.phoneNumber;
+  const chatKey = msg.replyChatId || phoneE164;
+  markChatInFlight(chatKey);
 
-  if (msg.type !== 'text') {
-    const reply =
-      'Maaf, saat ini layanan kami hanya mendukung pesan teks. Silakan kirim detail barang kiriman Anda dalam bentuk teks ya.';
-    await prisma.chatMessage.create({
-      data: {
-        sessionId: session.id,
-        direction: 'out',
-        senderRole: 'bot',
-        messageType: 'text',
-        text: reply,
-        intent: 'other',
-        sentAt: new Date(),
-      },
-    });
-    await sendWhatsAppReply(phoneE164, reply, requestId, { replyChatId: msg.replyChatId });
-    return;
-  }
+  try {
+    if (msg.type !== 'text') {
+      const reply =
+        'Maaf, saat ini layanan kami hanya mendukung pesan teks. Silakan kirim detail barang kiriman Anda dalam bentuk teks ya.';
+      await prisma.chatMessage.create({
+        data: {
+          sessionId: session.id,
+          direction: 'out',
+          senderRole: 'bot',
+          messageType: 'text',
+          text: reply,
+          intent: 'other',
+          sentAt: new Date(),
+        },
+      });
+      await sendWhatsAppReply(phoneE164, reply, requestId, {
+        replyChatId: msg.replyChatId,
+        chatKey,
+        messageId: msg.id,
+        quoteIfStacked: true,
+      });
+      return;
+    }
 
   const recentMessages = await prisma.chatMessage.findMany({
     where: {
@@ -360,7 +407,12 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
         sentAt: new Date(),
       },
     });
-    await sendWhatsAppReply(phoneE164, fallbackReply, requestId, { replyChatId: msg.replyChatId });
+    await sendWhatsAppReply(phoneE164, fallbackReply, requestId, {
+      replyChatId: msg.replyChatId,
+      chatKey,
+      messageId: msg.id,
+      quoteIfStacked: true,
+    });
     return;
   }
 
@@ -554,10 +606,16 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
   await sendWhatsAppReply(phoneE164, finalReply, requestId, {
     lastActiveAt: session.lastActiveAt,
     replyChatId: msg.replyChatId,
+    chatKey,
+    messageId: msg.id,
+    quoteIfStacked: true,
   });
 
   if (chatRes.escalate || hasHighRiskItem) {
     await sendWahaAdminContact(phoneE164, { replyChatId: msg.replyChatId });
+  }
+  } finally {
+    releaseChatInFlight(chatKey);
   }
 }
 
@@ -592,6 +650,9 @@ function extractMessagesFromWahaWebhook(body) {
 module.exports = {
   sendWhatsAppReply,
   sendWahaAdminContact,
+  markChatInFlight,
+  releaseChatInFlight,
+  isChatStacked,
   normalizeAdminWaDigits,
   formatAdminEscalationSuffix,
   extractMessagesFromWebhook,

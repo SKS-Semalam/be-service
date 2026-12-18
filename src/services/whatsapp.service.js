@@ -220,22 +220,63 @@ async function getOrCreateOpenOrder(sessionId) {
   });
 }
 
+function normalizeAdminWaDigits(rawNumber) {
+  const digits = String(rawNumber || '').replace(/[^\d]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0')) {
+    return `62${digits.slice(1)}`;
+  }
+  return digits;
+}
+
+async function sendWahaAdminContact(toPhone, options = {}) {
+  const digits = normalizeAdminWaDigits(env.adminWhatsappNumber);
+  if (!env.wahaBaseUrl || !digits) return { skipped: true };
+
+  const chatId = options.replyChatId || `${toWhatsAppId(toPhone)}@c.us`;
+  const headers = { 'Content-Type': 'application/json' };
+  if (env.wahaApiKey) {
+    headers['X-Api-Key'] = env.wahaApiKey;
+  }
+
+  return enqueuePerChat(chatId, async () => {
+    await wahaBestEffort(
+      '/api/sendContactVcard',
+      {
+        session: env.wahaSession,
+        chatId,
+        contacts: [
+          {
+            fullName: 'Admin GO Saudagar',
+            organization: 'GO Saudagar',
+            phoneNumber: `+${digits}`,
+            whatsappId: digits,
+          },
+        ],
+      },
+      headers
+    );
+  });
+}
+
 function formatAdminEscalationSuffix() {
-  if (!env.adminWhatsappNumber) {
+  const digits = normalizeAdminWaDigits(env.adminWhatsappNumber);
+  if (!digits) {
     return '\n\nTim admin kami akan segera menghubungi Anda.';
   }
-  return `\n\nUntuk bantuan lebih lanjut, silakan hubungi admin kami di WhatsApp: ${env.adminWhatsappNumber}`;
+  return `\n\nUntuk pengecekan & bantuan lebih lanjut, langsung chat admin kami ya Kak: https://wa.me/${digits}`;
 }
 
 function formatConfirmationSummary(savedItems) {
-  const lines = savedItems.map(
-    (item, idx) =>
-      `${idx + 1}. ${item.namaBarang} · ${item.jumlah} ${item.satuan} · ± Rp${Number(item.estimasiNilai).toLocaleString('id-ID')}`
-  );
+  const lines = savedItems.map((item, idx) => {
+    const nilai = Number(item.estimasiNilai);
+    const nilaiSuffix = nilai > 0 ? `, ± Rp${nilai.toLocaleString('id-ID')}` : '';
+    return `${idx + 1}. ${item.namaBarang} (${item.jumlah} ${item.satuan}${nilaiSuffix})`;
+  });
   return (
-    'Data barang Anda sudah kami catat dan menunggu validasi admin:\n' +
+    'Ringkasan pesanan yang sudah masuk:\n' +
     lines.join('\n') +
-    '\nKami akan menghubungi Anda jika ada yang perlu diperjelas.'
+    '\n\nTim admin kami cek dulu ya Kak, nanti langsung dikabari kalau sudah oke atau ada yang perlu dikonfirmasi.'
   );
 }
 
@@ -514,6 +555,10 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
     lastActiveAt: session.lastActiveAt,
     replyChatId: msg.replyChatId,
   });
+
+  if (chatRes.escalate || hasHighRiskItem) {
+    await sendWahaAdminContact(phoneE164, { replyChatId: msg.replyChatId });
+  }
 }
 
 /**
@@ -546,6 +591,9 @@ function extractMessagesFromWahaWebhook(body) {
 
 module.exports = {
   sendWhatsAppReply,
+  sendWahaAdminContact,
+  normalizeAdminWaDigits,
+  formatAdminEscalationSuffix,
   extractMessagesFromWebhook,
   extractMessagesFromWahaWebhook,
   isWithin24HourWindow,

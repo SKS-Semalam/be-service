@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest';
 
+const { env } = require('../../src/config/env');
 const {
   extractMessagesFromWahaWebhook,
   isWithin24HourWindow,
+  normalizeAdminWaDigits,
+  formatAdminEscalationSuffix,
 } = require('../../src/services/whatsapp.service');
 
 describe('WAHA Webhook Extractor & Anti-Ban Guards', () => {
@@ -91,5 +94,21 @@ describe('WAHA Webhook Extractor & Anti-Ban Guards', () => {
     const over25h = new Date(now.getTime() - 25 * 60 * 60 * 1000);
     expect(isWithin24HourWindow(within1h)).toBe(true);
     expect(isWithin24HourWindow(over25h)).toBe(false);
+  });
+
+  it('formats ADMIN_WHATSAPP_NUMBER into wa.me link for escalation', () => {
+    const prev = env.adminWhatsappNumber;
+    try {
+      expect(normalizeAdminWaDigits('+62 812-3456-7890')).toBe('6281234567890');
+      expect(normalizeAdminWaDigits('081234567890')).toBe('6281234567890');
+
+      env.adminWhatsappNumber = '0812-3456-7890';
+      expect(formatAdminEscalationSuffix()).toContain('https://wa.me/6281234567890');
+
+      env.adminWhatsappNumber = '';
+      expect(formatAdminEscalationSuffix()).toContain('Tim admin kami akan segera menghubungi Anda.');
+    } finally {
+      env.adminWhatsappNumber = prev;
+    }
   });
 });

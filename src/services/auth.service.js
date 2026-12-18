@@ -7,8 +7,10 @@ const { toE164, maskPhone } = require('../utils/phone');
 const whatsappService = require('./whatsapp.service');
 const {
   InvalidCredentialsError,
+  UnauthorizedError,
   BadRequestError,
   NotFoundError,
+  ConflictError,
   ValidationError,
   UpstreamError,
 } = require('../utils/errors');
@@ -78,6 +80,32 @@ async function ensureNotReusedPassword(newPassword, currentPasswordHash) {
   }
 }
 
+function signAdminAccessToken(admin) {
+  return jwt.sign(
+    {
+      username: admin.username,
+      tv: admin.tokenVersion ?? 0,
+    },
+    env.jwtSecret,
+    {
+      subject: admin.id,
+      expiresIn: env.jwtExpiresInSeconds,
+    }
+  );
+}
+
+function formatAdminProfile(admin) {
+  return {
+    id: admin.id,
+    username: admin.username,
+    phone_number: admin.phoneNumber ?? null,
+    last_login_at: admin.lastLoginAt ? admin.lastLoginAt.toISOString() : null,
+    password_changed_at: admin.passwordChangedAt ? admin.passwordChangedAt.toISOString() : null,
+    created_at: admin.createdAt.toISOString(),
+    updated_at: admin.updatedAt.toISOString(),
+  };
+}
+
 /**
  * Authenticates an admin user and issues a signed JWT bound to tokenVersion.
  *
@@ -104,17 +132,7 @@ async function loginAdmin(username, password) {
     data: { lastLoginAt: new Date() },
   });
 
-  const accessToken = jwt.sign(
-    {
-      username: admin.username,
-      tv: admin.tokenVersion ?? 0,
-    },
-    env.jwtSecret,
-    {
-      subject: admin.id,
-      expiresIn: env.jwtExpiresInSeconds,
-    }
-  );
+  const accessToken = signAdminAccessToken(admin);
 
   return {
     access_token: accessToken,
@@ -123,6 +141,7 @@ async function loginAdmin(username, password) {
     user: {
       id: admin.id,
       username: admin.username,
+      phone_number: admin.phoneNumber ?? null,
     },
   };
 }
@@ -363,11 +382,143 @@ async function recoveryResetPassword({ username, newPassword }) {
   };
 }
 
+/**
+ * Fetches the authenticated admin's safe profile fields.
+ *
+ * @param {string} adminId
+ */
+async function getAdminProfile(adminId) {
+  const admin = await prisma.adminUser.findUnique({
+    where: { id: adminId },
+    select: {
+      id: true,
+      username: true,
+      phoneNumber: true,
+      isActive: true,
+      lastLoginAt: true,
+      passwordChangedAt: true,
+      createdAt: true,
+      updatedAt: true,
+    },
+  });
+
+  if (!admin || !admin.isActive) {
+    throw new NotFoundError('Akun admin tidak ditemukan atau tidak aktif.');
+  }
+
+  return formatAdminProfile(admin);
+}
+
+/**
+ * Partially updates the authenticated admin's username and/or phoneNumber.
+ *
+ * @param {string} adminId
+ * @param {{ username?: string, phoneNumber?: string | null }} payload
+ */
+async function updateAdminProfile(adminId, { username, phoneNumber }) {
+  const data = {};
+  if (username !== undefined) data.username = username;
+  if (phoneNumber !== undefined) data.phoneNumber = phoneNumber;
+
+  try {
+    const updated = await prisma.adminUser.update({
+      where: { id: adminId },
+      data,
+      select: {
+        id: true,
+        username: true,
+        phoneNumber: true,
+        lastLoginAt: true,
+        passwordChangedAt: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+    return formatAdminProfile(updated);
+  } catch (err) {
+    if (err && err.code === 'P2002') {
+      throw new ConflictError('Username sudah digunakan oleh akun lain.', 'CONFLICT');
+    }
+    if (err && err.code === 'P2025') {
+      throw new NotFoundError('Akun admin tidak ditemukan.');
+    }
+    throw err;
+  }
+}
+
+/**
+ * Changes the authenticated admin's password, revokes prior JWTs & pending OTPs,
+ * and issues a fresh access_token for the active session.
+ *
+ * @param {string} adminId
+ * @param {{ currentPassword: string, newPassword: string }} params
+ */
+async function changeAdminPassword(adminId, { currentPassword, newPassword }) {
+  const admin = await prisma.adminUser.findUnique({
+    where: { id: adminId },
+    select: {
+      id: true,
+      username: true,
+      passwordHash: true,
+      isActive: true,
+    },
+  });
+
+  if (!admin || !admin.isActive) {
+    throw new UnauthorizedError('Akun admin tidak ditemukan atau tidak aktif.');
+  }
+
+  const isCurrentMatch = await bcrypt.compare(currentPassword, admin.passwordHash);
+  if (!isCurrentMatch) {
+    throw new InvalidCredentialsError('Kata sandi saat ini salah.');
+  }
+
+  await ensureNotReusedPassword(newPassword, admin.passwordHash);
+
+  const newPasswordHash = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
+  const now = new Date();
+
+  const updatedAdmin = await prisma.$transaction(async (tx) => {
+    await tx.passwordResetToken.updateMany({
+      where: { adminUserId: admin.id, usedAt: null },
+      data: { usedAt: now },
+    });
+
+    return tx.adminUser.update({
+      where: { id: admin.id },
+      data: {
+        passwordHash: newPasswordHash,
+        tokenVersion: { increment: 1 },
+        passwordChangedAt: now,
+      },
+      select: {
+        id: true,
+        username: true,
+        tokenVersion: true,
+        passwordChangedAt: true,
+      },
+    });
+  });
+
+  const accessToken = signAdminAccessToken(updatedAdmin);
+
+  return {
+    message: 'Kata sandi berhasil diperbarui. Semua sesi di perangkat lain telah dicabut.',
+    password_changed_at: updatedAdmin.passwordChangedAt.toISOString(),
+    access_token: accessToken,
+    token_type: 'Bearer',
+    expires_in: env.jwtExpiresInSeconds,
+  };
+}
+
 module.exports = {
   loginAdmin,
   requestPasswordReset,
   confirmPasswordReset,
   recoveryResetPassword,
+  getAdminProfile,
+  updateAdminProfile,
+  changeAdminPassword,
   generateOtpCode,
   hashResetOtp,
 };

@@ -1,4 +1,5 @@
 const { z } = require('zod');
+const { toE164 } = require('../utils/phone');
 
 const usernameField = z
   .string({ message: 'Username wajib diisi.' })
@@ -13,6 +14,32 @@ const newPasswordSchema = z
   .regex(/[A-Z]/, 'Kata sandi baru harus mengandung minimal 1 huruf besar.')
   .regex(/[a-z]/, 'Kata sandi baru harus mengandung minimal 1 huruf kecil.')
   .regex(/[0-9]/, 'Kata sandi baru harus mengandung minimal 1 angka.');
+
+const profilePhoneSchema = z.union([z.string(), z.null()]).transform((val, ctx) => {
+  if (val === null) return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  try {
+    return toE164(trimmed);
+  } catch {
+    ctx.addIssue({
+      code: 'custom',
+      message:
+        'Format nomor WhatsApp tidak valid (gunakan format internasional E.164, mis. +6281234567890).',
+    });
+    return z.NEVER;
+  }
+});
+
+function ensureConfirmPasswordMatches(data, ctx) {
+  if (data.new_password !== data.confirm_password) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['confirm_password'],
+      message: 'Konfirmasi kata sandi tidak cocok dengan kata sandi baru.',
+    });
+  }
+}
 
 const loginSchema = z
   .object({
@@ -42,15 +69,7 @@ const resetPasswordSchema = z
       .min(1, 'Konfirmasi kata sandi wajib diisi.'),
   })
   .strict()
-  .superRefine((data, ctx) => {
-    if (data.new_password !== data.confirm_password) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['confirm_password'],
-        message: 'Konfirmasi kata sandi tidak cocok dengan kata sandi baru.',
-      });
-    }
-  });
+  .superRefine(ensureConfirmPasswordMatches);
 
 const recoveryResetPasswordSchema = z
   .object({
@@ -61,15 +80,41 @@ const recoveryResetPasswordSchema = z
       .min(1, 'Konfirmasi kata sandi wajib diisi.'),
   })
   .strict()
+  .superRefine(ensureConfirmPasswordMatches);
+
+const updateProfileSchema = z
+  .object({
+    username: usernameField
+      .regex(
+        /^[a-zA-Z0-9._-]+$/,
+        'Username hanya boleh mengandung huruf, angka, titik, garis bawah, atau tanda hubung.'
+      )
+      .optional(),
+    phone_number: profilePhoneSchema.optional(),
+  })
+  .strict()
   .superRefine((data, ctx) => {
-    if (data.new_password !== data.confirm_password) {
+    if (data.username === undefined && data.phone_number === undefined) {
       ctx.addIssue({
         code: 'custom',
-        path: ['confirm_password'],
-        message: 'Konfirmasi kata sandi tidak cocok dengan kata sandi baru.',
+        path: [],
+        message: 'Minimal satu field profil (username atau phone_number) harus diisi.',
       });
     }
   });
+
+const changePasswordSchema = z
+  .object({
+    current_password: z
+      .string({ message: 'Kata sandi saat ini wajib diisi.' })
+      .min(1, 'Kata sandi saat ini tidak boleh kosong.'),
+    new_password: newPasswordSchema,
+    confirm_password: z
+      .string({ message: 'Konfirmasi kata sandi wajib diisi.' })
+      .min(1, 'Konfirmasi kata sandi wajib diisi.'),
+  })
+  .strict()
+  .superRefine(ensureConfirmPasswordMatches);
 
 module.exports = {
   loginSchema,
@@ -77,4 +122,6 @@ module.exports = {
   forgotPasswordSchema,
   resetPasswordSchema,
   recoveryResetPasswordSchema,
+  updateProfileSchema,
+  changePasswordSchema,
 };

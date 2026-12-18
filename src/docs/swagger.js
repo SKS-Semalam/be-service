@@ -270,6 +270,40 @@ const swaggerSpec = {
           confirm_password: { type: 'string', minLength: 8, maxLength: 128, example: 'NewPassword2' },
         },
       },
+      UpdateProfileInput: {
+        type: 'object',
+        description: 'Minimal satu field profil diisi (parsial).',
+        properties: {
+          username: {
+            type: 'string',
+            minLength: 3,
+            maxLength: 50,
+            pattern: '^[a-zA-Z0-9._-]+$',
+            example: 'admin_ops',
+          },
+          phone_number: {
+            type: 'string',
+            nullable: true,
+            description: 'Nomor WhatsApp admin dalam format E.164 (atau null untuk menghapus).',
+            example: '+6281234567890',
+          },
+        },
+      },
+      ChangePasswordInput: {
+        type: 'object',
+        required: ['current_password', 'new_password', 'confirm_password'],
+        properties: {
+          current_password: { type: 'string', minLength: 1, example: 'OldPassword1' },
+          new_password: {
+            type: 'string',
+            minLength: 8,
+            maxLength: 128,
+            description: 'Minimal 8 karakter dengan minimal 1 huruf besar, 1 huruf kecil, dan 1 angka.',
+            example: 'NewPassword2',
+          },
+          confirm_password: { type: 'string', minLength: 8, maxLength: 128, example: 'NewPassword2' },
+        },
+      },
     },
   },
   paths: {
@@ -313,6 +347,59 @@ const swaggerSpec = {
           200: { description: 'Login berhasil' },
           401: { description: 'INVALID_CREDENTIALS' },
           429: { description: 'RATE_LIMITED' },
+        },
+      },
+    },
+    '/auth/profile': {
+      get: {
+        summary: 'Ambil profil admin yang sedang login',
+        tags: ['Auth'],
+        security: [{ BearerAuth: [] }],
+        responses: {
+          200: { description: 'Profil admin' },
+          401: { description: 'UNAUTHORIZED / TOKEN_REVOKED' },
+          404: { description: 'NOT_FOUND' },
+        },
+      },
+      patch: {
+        summary: 'Perbarui profil admin (username dan/atau phone_number) secara parsial',
+        tags: ['Auth'],
+        security: [{ BearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/UpdateProfileInput' },
+            },
+          },
+        },
+        responses: {
+          200: { description: 'Profil admin berhasil diperbarui' },
+          401: { description: 'UNAUTHORIZED / TOKEN_REVOKED' },
+          404: { description: 'NOT_FOUND' },
+          409: { description: 'CONFLICT (username sudah digunakan)' },
+          422: { description: 'VALIDATION_ERROR' },
+        },
+      },
+    },
+    '/auth/change-password': {
+      post: {
+        summary: 'Ubah kata sandi admin terautentikasi, cabut JWT lama, dan terbitkan JWT baru',
+        tags: ['Auth'],
+        security: [{ BearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/ChangePasswordInput' },
+            },
+          },
+        },
+        responses: {
+          200: { description: 'Kata sandi berhasil diubah dan JWT baru diterbitkan' },
+          401: { description: 'UNAUTHORIZED / TOKEN_REVOKED / INVALID_CREDENTIALS (kata sandi saat ini salah)' },
+          422: { description: 'VALIDATION_ERROR (kebijakan kata sandi / konfirmasi tidak cocok / reuse kata sandi lama)' },
+          429: { description: 'RATE_LIMITED (maks 5 req / 15 menit / IP)' },
         },
       },
     },

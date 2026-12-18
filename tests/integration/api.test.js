@@ -13,6 +13,7 @@ process.env.AI_MOCK_MODE = 'true';
 process.env.ADMIN_WHATSAPP_NUMBER = '+628111111111';
 
 const { prisma } = require('../../src/config/prisma');
+const { env } = require('../../src/config/env');
 const { createApp } = require('../../src/app');
 const { processIncomingMessage } = require('../../src/services/whatsapp.service');
 const whatsappService = require('../../src/services/whatsapp.service');
@@ -40,6 +41,7 @@ describe('GO Saudagar Back-End API Integration & Contract Tests', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     delete process.env.ADMIN_RECOVERY_KEY;
+    env.adminRecoveryKey = '';
     vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValue({
       id: '11111111-1111-4111-8111-111111111111',
       username: 'admin',
@@ -1976,5 +1978,200 @@ describe('GO Saudagar Back-End API Integration & Contract Tests', () => {
       });
     expect(resetLimited.status).toBe(429);
     expect(resetLimited.body.error.code).toBe('RATE_LIMITED');
+  });
+
+  it('GET and PATCH /api/v1/auth/profile return and partially update admin profile with validation & conflict handling', async () => {
+    const adminId = '11111111-1111-4111-8111-111111111111';
+    const token = makeAuthToken();
+    const now = new Date('2026-12-18T12:00:00.000Z');
+
+    // Unauthorized without token
+    const unauthRes = await request(app).get('/api/v1/auth/profile');
+    expect(unauthRes.status).toBe(401);
+
+    // GET /api/v1/auth/profile (1st findUnique = requireAuth, 2nd = getAdminProfile)
+    vi.spyOn(prisma.adminUser, 'findUnique')
+      .mockResolvedValueOnce({ id: adminId, username: 'admin', isActive: true, tokenVersion: 0 })
+      .mockResolvedValueOnce({
+        id: adminId,
+        username: 'admin',
+        phoneNumber: '+6281234567890',
+        isActive: true,
+        lastLoginAt: now,
+        passwordChangedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+    const getRes = await request(app)
+      .get('/api/v1/auth/profile')
+      .set('Authorization', `Bearer ${token}`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.data).toEqual({
+      id: adminId,
+      username: 'admin',
+      phone_number: '+6281234567890',
+      last_login_at: now.toISOString(),
+      password_changed_at: null,
+      created_at: now.toISOString(),
+      updated_at: now.toISOString(),
+    });
+
+    // PATCH empty body -> 422
+    const emptyRes = await request(app)
+      .patch('/api/v1/auth/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({});
+    expect(emptyRes.status).toBe(422);
+    expect(emptyRes.body.error.code).toBe('VALIDATION_ERROR');
+
+    // PATCH forbidden field -> 422
+    const forbiddenFieldRes = await request(app)
+      .patch('/api/v1/auth/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ token_version: 99 });
+    expect(forbiddenFieldRes.status).toBe(422);
+
+    // PATCH valid partial update
+    const updateSpy = vi.spyOn(prisma.adminUser, 'update').mockResolvedValueOnce({
+      id: adminId,
+      username: 'admin_ops',
+      phoneNumber: '+6281999888777',
+      lastLoginAt: now,
+      passwordChangedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const patchRes = await request(app)
+      .patch('/api/v1/auth/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ username: 'admin_ops', phone_number: '6281999888777' });
+
+    expect(patchRes.status).toBe(200);
+    expect(patchRes.body.data.username).toBe('admin_ops');
+    expect(patchRes.body.data.phone_number).toBe('+6281999888777');
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: adminId },
+        data: { username: 'admin_ops', phoneNumber: '+6281999888777' },
+      })
+    );
+
+    // PATCH duplicate username -> 409 CONFLICT
+    updateSpy.mockRejectedValueOnce(Object.assign(new Error('Unique'), { code: 'P2002' }));
+    const conflictRes = await request(app)
+      .patch('/api/v1/auth/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ username: 'existing_user' });
+    expect(conflictRes.status).toBe(409);
+    expect(conflictRes.body.error.code).toBe('CONFLICT');
+  });
+
+  it('POST /api/v1/auth/change-password validates current password, revokes old JWT, issues fresh JWT, and enforces rate limit', async () => {
+    const adminId = '11111111-1111-4111-8111-111111111111';
+    const oldHash = await bcrypt.hash('OldPassword1', 4);
+    const changedAt = new Date('2026-12-18T12:30:00.000Z');
+    const oldToken = makeAuthToken({ tv: 0 });
+
+    // Wrong current_password -> 401 INVALID_CREDENTIALS
+    vi.spyOn(prisma.adminUser, 'findUnique')
+      .mockResolvedValueOnce({ id: adminId, username: 'admin', isActive: true, tokenVersion: 0 })
+      .mockResolvedValueOnce({ id: adminId, username: 'admin', passwordHash: oldHash, isActive: true });
+
+    const wrongRes = await request(app)
+      .post('/api/v1/auth/change-password')
+      .set('Authorization', `Bearer ${oldToken}`)
+      .set('X-Forwarded-For', '10.20.1.1')
+      .send({
+        current_password: 'WrongPassword1',
+        new_password: 'NewPassword2',
+        confirm_password: 'NewPassword2',
+      });
+    expect(wrongRes.status).toBe(401);
+    expect(wrongRes.body.error.code).toBe('INVALID_CREDENTIALS');
+
+    // Happy path -> 200 with new access_token & revoked old token
+    vi.spyOn(prisma.adminUser, 'findUnique')
+      .mockResolvedValueOnce({ id: adminId, username: 'admin', isActive: true, tokenVersion: 0 })
+      .mockResolvedValueOnce({ id: adminId, username: 'admin', passwordHash: oldHash, isActive: true });
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb) =>
+      cb({
+        passwordResetToken: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+        adminUser: {
+          update: vi.fn().mockResolvedValue({
+            id: adminId,
+            username: 'admin',
+            tokenVersion: 1,
+            passwordChangedAt: changedAt,
+          }),
+        },
+      })
+    );
+
+    const okRes = await request(app)
+      .post('/api/v1/auth/change-password')
+      .set('Authorization', `Bearer ${oldToken}`)
+      .set('X-Forwarded-For', '10.20.1.2')
+      .send({
+        current_password: 'OldPassword1',
+        new_password: 'NewPassword2',
+        confirm_password: 'NewPassword2',
+      });
+
+    expect(okRes.status).toBe(200);
+    expect(okRes.body.data.access_token).toBeTypeOf('string');
+    expect(okRes.body.data.token_type).toBe('Bearer');
+    expect(okRes.body.data.password_changed_at).toBe(changedAt.toISOString());
+    expect(JSON.stringify(okRes.body)).not.toContain('OldPassword1');
+    expect(JSON.stringify(okRes.body)).not.toContain('NewPassword2');
+
+    // Old token (tv=0) is rejected with 401 TOKEN_REVOKED
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+      id: adminId,
+      username: 'admin',
+      isActive: true,
+      tokenVersion: 1,
+    });
+    const staleRes = await request(app)
+      .get('/api/v1/auth/profile')
+      .set('Authorization', `Bearer ${oldToken}`);
+    expect(staleRes.status).toBe(401);
+    expect(staleRes.body.error.code).toBe('TOKEN_REVOKED');
+
+    // Fresh token returned by change-password succeeds
+    vi.spyOn(prisma.adminUser, 'findUnique')
+      .mockResolvedValueOnce({ id: adminId, username: 'admin', isActive: true, tokenVersion: 1 })
+      .mockResolvedValueOnce({
+        id: adminId,
+        username: 'admin',
+        phoneNumber: null,
+        isActive: true,
+        lastLoginAt: changedAt,
+        passwordChangedAt: changedAt,
+        createdAt: changedAt,
+        updatedAt: changedAt,
+      });
+    const freshRes = await request(app)
+      .get('/api/v1/auth/profile')
+      .set('Authorization', `Bearer ${okRes.body.data.access_token}`);
+    expect(freshRes.status).toBe(200);
+
+    // Rate limit 5/15m on change-password
+    for (let i = 0; i < 5; i += 1) {
+      const r = await request(app)
+        .post('/api/v1/auth/change-password')
+        .set('Authorization', `Bearer ${oldToken}`)
+        .set('X-Forwarded-For', '10.20.99.1')
+        .send({ current_password: '' });
+      expect(r.status).toBe(422);
+    }
+    const limitedRes = await request(app)
+      .post('/api/v1/auth/change-password')
+      .set('Authorization', `Bearer ${oldToken}`)
+      .set('X-Forwarded-For', '10.20.99.1')
+      .send({ current_password: '' });
+    expect(limitedRes.status).toBe(429);
+    expect(limitedRes.body.error.code).toBe('RATE_LIMITED');
   });
 });

@@ -7,12 +7,15 @@ process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test-jwt-secret-key';
 
 const { prisma } = require('../../src/config/prisma');
+const { env } = require('../../src/config/env');
 const { requireAuth } = require('../../src/middlewares/auth');
 const { verifyRecoveryKeyHeader, requireRecoveryKey } = require('../../src/middlewares/recoveryAuth');
 const {
   forgotPasswordSchema,
   resetPasswordSchema,
   recoveryResetPasswordSchema,
+  updateProfileSchema,
+  changePasswordSchema,
 } = require('../../src/validators/auth.validator');
 const authService = require('../../src/services/auth.service');
 const whatsappService = require('../../src/services/whatsapp.service');
@@ -22,6 +25,7 @@ describe('Admin Password Reset Unit Tests', () => {
     vi.restoreAllMocks();
     delete process.env.ADMIN_RECOVERY_KEY;
     delete process.env.ADMIN_WHATSAPP_NUMBER;
+    env.adminRecoveryKey = '';
   });
 
   describe('Auth Validators', () => {
@@ -301,6 +305,229 @@ describe('Admin Password Reset Unit Tests', () => {
         statusCode: 401,
         code: 'UNAUTHORIZED',
       });
+    });
+  });
+
+  describe('Profile & Change Password Validators', () => {
+    it('updateProfileSchema accepts partial updates and normalizes phone_number to E.164 or null', () => {
+      expect(updateProfileSchema.parse({ username: ' admin_baru.1 ' })).toEqual({
+        username: 'admin_baru.1',
+      });
+      expect(updateProfileSchema.parse({ phone_number: '6281234567890' })).toEqual({
+        phone_number: '+6281234567890',
+      });
+      expect(updateProfileSchema.parse({ phone_number: '+6281234567890' })).toEqual({
+        phone_number: '+6281234567890',
+      });
+      expect(updateProfileSchema.parse({ phone_number: '   ' })).toEqual({
+        phone_number: null,
+      });
+      expect(updateProfileSchema.parse({ phone_number: null })).toEqual({
+        phone_number: null,
+      });
+      expect(
+        updateProfileSchema.parse({ username: 'admin2', phone_number: '+6281999888777' })
+      ).toEqual({
+        username: 'admin2',
+        phone_number: '+6281999888777',
+      });
+    });
+
+    it('updateProfileSchema rejects empty body, invalid username/phone, and forbidden fields', () => {
+      expect(() => updateProfileSchema.parse({})).toThrow();
+      expect(() => updateProfileSchema.parse({ username: 'ab' })).toThrow();
+      expect(() => updateProfileSchema.parse({ username: 'bad user!' })).toThrow();
+      expect(() => updateProfileSchema.parse({ phone_number: 'abc' })).toThrow();
+      expect(() => updateProfileSchema.parse({ phone_number: '08123' })).toThrow();
+      expect(() => updateProfileSchema.parse({ is_active: false })).toThrow();
+      expect(() => updateProfileSchema.parse({ token_version: 99 })).toThrow();
+    });
+
+    it('changePasswordSchema validates current_password, new_password strength, confirm_password, and strictness', () => {
+      expect(
+        changePasswordSchema.parse({
+          current_password: 'OldPassword1',
+          new_password: 'NewPassword2',
+          confirm_password: 'NewPassword2',
+        })
+      ).toEqual({
+        current_password: 'OldPassword1',
+        new_password: 'NewPassword2',
+        confirm_password: 'NewPassword2',
+      });
+
+      expect(() =>
+        changePasswordSchema.parse({
+          current_password: '',
+          new_password: 'NewPassword2',
+          confirm_password: 'NewPassword2',
+        })
+      ).toThrow();
+
+      expect(() =>
+        changePasswordSchema.parse({
+          current_password: 'OldPassword1',
+          new_password: 'weak',
+          confirm_password: 'weak',
+        })
+      ).toThrow();
+
+      const mismatch = changePasswordSchema.safeParse({
+        current_password: 'OldPassword1',
+        new_password: 'NewPassword2',
+        confirm_password: 'DifferentPassword2',
+      });
+      expect(mismatch.success).toBe(false);
+      expect(mismatch.error.issues.some((i) => i.path.join('.') === 'confirm_password')).toBe(true);
+
+      expect(() =>
+        changePasswordSchema.parse({
+          current_password: 'OldPassword1',
+          new_password: 'NewPassword2',
+          confirm_password: 'NewPassword2',
+          extra: true,
+        })
+      ).toThrow();
+    });
+  });
+
+  describe('Auth Service Profile & Change Password Logic', () => {
+    it('getAdminProfile returns safe profile without passwordHash or tokenVersion', async () => {
+      const now = new Date('2026-12-18T10:00:00.000Z');
+      vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+        id: 'admin-1',
+        username: 'admin',
+        phoneNumber: '+6281234567890',
+        isActive: true,
+        lastLoginAt: now,
+        passwordChangedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const profile = await authService.getAdminProfile('admin-1');
+      expect(profile).toEqual({
+        id: 'admin-1',
+        username: 'admin',
+        phone_number: '+6281234567890',
+        last_login_at: now.toISOString(),
+        password_changed_at: null,
+        created_at: now.toISOString(),
+        updated_at: now.toISOString(),
+      });
+      expect(profile).not.toHaveProperty('passwordHash');
+      expect(profile).not.toHaveProperty('password_hash');
+      expect(profile).not.toHaveProperty('tokenVersion');
+      expect(profile).not.toHaveProperty('token_version');
+    });
+
+    it('updateAdminProfile updates supplied fields only and maps P2002/P2025 errors', async () => {
+      const now = new Date('2026-12-18T10:00:00.000Z');
+      const updateSpy = vi.spyOn(prisma.adminUser, 'update').mockResolvedValueOnce({
+        id: 'admin-1',
+        username: 'admin',
+        phoneNumber: '+6281999888777',
+        lastLoginAt: now,
+        passwordChangedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const updated = await authService.updateAdminProfile('admin-1', {
+        phoneNumber: '+6281999888777',
+      });
+      expect(updateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'admin-1' },
+          data: { phoneNumber: '+6281999888777' },
+        })
+      );
+      expect(updated.phone_number).toBe('+6281999888777');
+
+      updateSpy.mockRejectedValueOnce(Object.assign(new Error('Unique'), { code: 'P2002' }));
+      await expect(
+        authService.updateAdminProfile('admin-1', { username: 'taken' })
+      ).rejects.toMatchObject({ statusCode: 409, code: 'CONFLICT' });
+
+      updateSpy.mockRejectedValueOnce(Object.assign(new Error('Missing'), { code: 'P2025' }));
+      await expect(
+        authService.updateAdminProfile('admin-1', { username: 'ghost' })
+      ).rejects.toMatchObject({ statusCode: 404, code: 'NOT_FOUND' });
+    });
+
+    it('changeAdminPassword verifies current password, prevents reuse, revokes old tokens, and issues new JWT', async () => {
+      const currentHash = await bcrypt.hash('OldPassword1', 4);
+      const changedAt = new Date('2026-12-18T11:00:00.000Z');
+
+      // Wrong current password -> 401 INVALID_CREDENTIALS
+      vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+        id: 'admin-1',
+        username: 'admin',
+        passwordHash: currentHash,
+        isActive: true,
+      });
+      await expect(
+        authService.changeAdminPassword('admin-1', {
+          currentPassword: 'WrongPassword1',
+          newPassword: 'NewPassword2',
+        })
+      ).rejects.toMatchObject({ statusCode: 401, code: 'INVALID_CREDENTIALS' });
+
+      // Reuse current password -> 422 VALIDATION_ERROR
+      vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+        id: 'admin-1',
+        username: 'admin',
+        passwordHash: currentHash,
+        isActive: true,
+      });
+      await expect(
+        authService.changeAdminPassword('admin-1', {
+          currentPassword: 'OldPassword1',
+          newPassword: 'OldPassword1',
+        })
+      ).rejects.toMatchObject({ statusCode: 422, code: 'VALIDATION_ERROR' });
+
+      // Success -> revokes OTPs, increments tokenVersion, returns fresh JWT with tv=1
+      vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+        id: 'admin-1',
+        username: 'admin',
+        passwordHash: currentHash,
+        isActive: true,
+      });
+      const otpRevokeMock = vi.fn().mockResolvedValue({ count: 1 });
+      const adminUpdateMock = vi.fn().mockResolvedValue({
+        id: 'admin-1',
+        username: 'admin',
+        tokenVersion: 1,
+        passwordChangedAt: changedAt,
+      });
+      vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb) =>
+        cb({
+          passwordResetToken: { updateMany: otpRevokeMock },
+          adminUser: { update: adminUpdateMock },
+        })
+      );
+
+      const res = await authService.changeAdminPassword('admin-1', {
+        currentPassword: 'OldPassword1',
+        newPassword: 'NewPassword2',
+      });
+
+      expect(otpRevokeMock).toHaveBeenCalledTimes(1);
+      expect(adminUpdateMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'admin-1' },
+          data: expect.objectContaining({
+            tokenVersion: { increment: 1 },
+            passwordChangedAt: expect.any(Date),
+          }),
+        })
+      );
+      expect(res.token_type).toBe('Bearer');
+      expect(res.password_changed_at).toBe(changedAt.toISOString());
+      const decoded = jwt.verify(res.access_token, process.env.JWT_SECRET);
+      expect(decoded.sub).toBe('admin-1');
+      expect(decoded.tv).toBe(1);
     });
   });
 });

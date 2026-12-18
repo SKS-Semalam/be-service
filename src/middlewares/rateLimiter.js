@@ -32,4 +32,31 @@ const apiLimiter = rateLimit({
   handler: rateLimitHandler,
 });
 
-module.exports = { loginLimiter, apiLimiter };
+/**
+ * Forgot-password OTP request limiter: 3 requests per 15 minutes per IP.
+ */
+const forgotPasswordLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 3,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+
+/**
+ * Password reset / recovery limiter: 5 requests per 15 minutes per IP.
+ */
+const passwordResetLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+
+module.exports = {
+  loginLimiter,
+  apiLimiter,
+  forgotPasswordLimiter,
+  passwordResetLimiter,
+};

@@ -22,6 +22,12 @@ const swaggerSpec = {
         in: 'header',
         name: 'X-Internal-Key',
       },
+      RecoveryKeyAuth: {
+        type: 'apiKey',
+        in: 'header',
+        name: 'X-Recovery-Key',
+        description: 'Kunci pemulihan darurat admin (ADMIN_RECOVERY_KEY).',
+      },
     },
     schemas: {
       ErrorResponse: {
@@ -226,6 +232,44 @@ const swaggerSpec = {
           },
         },
       },
+      ForgotPasswordInput: {
+        type: 'object',
+        required: ['username'],
+        properties: {
+          username: { type: 'string', minLength: 3, maxLength: 50, example: 'admin' },
+        },
+      },
+      ResetPasswordInput: {
+        type: 'object',
+        required: ['username', 'otp', 'new_password', 'confirm_password'],
+        properties: {
+          username: { type: 'string', minLength: 3, maxLength: 50, example: 'admin' },
+          otp: { type: 'string', pattern: '^\\d{6}$', example: '482910' },
+          new_password: {
+            type: 'string',
+            minLength: 8,
+            maxLength: 128,
+            description: 'Minimal 8 karakter dengan minimal 1 huruf besar, 1 huruf kecil, dan 1 angka.',
+            example: 'NewPassword2',
+          },
+          confirm_password: { type: 'string', minLength: 8, maxLength: 128, example: 'NewPassword2' },
+        },
+      },
+      RecoveryResetPasswordInput: {
+        type: 'object',
+        required: ['username', 'new_password', 'confirm_password'],
+        properties: {
+          username: { type: 'string', minLength: 3, maxLength: 50, example: 'admin' },
+          new_password: {
+            type: 'string',
+            minLength: 8,
+            maxLength: 128,
+            description: 'Minimal 8 karakter dengan minimal 1 huruf besar, 1 huruf kecil, dan 1 angka.',
+            example: 'NewPassword2',
+          },
+          confirm_password: { type: 'string', minLength: 8, maxLength: 128, example: 'NewPassword2' },
+        },
+      },
     },
   },
   paths: {
@@ -269,6 +313,70 @@ const swaggerSpec = {
           200: { description: 'Login berhasil' },
           401: { description: 'INVALID_CREDENTIALS' },
           429: { description: 'RATE_LIMITED' },
+        },
+      },
+    },
+    '/auth/forgot-password': {
+      post: {
+        summary: 'Minta kode OTP 6 digit via WhatsApp untuk reset kata sandi admin',
+        tags: ['Auth'],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/ForgotPasswordInput' },
+            },
+          },
+        },
+        responses: {
+          200: { description: 'Respons generik anti-enumerasi (OTP dikirim bila akun aktif & nomor WA tersedia)' },
+          422: { description: 'VALIDATION_ERROR' },
+          429: { description: 'RATE_LIMITED (maks 3 req / 15 menit / IP)' },
+          503: { description: 'WHATSAPP_DELIVERY_FAILED' },
+        },
+      },
+    },
+    '/auth/reset-password': {
+      post: {
+        summary: 'Konfirmasi OTP WhatsApp untuk reset kata sandi admin dan mencabut semua JWT lama',
+        tags: ['Auth'],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/ResetPasswordInput' },
+            },
+          },
+        },
+        responses: {
+          200: { description: 'Kata sandi berhasil direset dan semua JWT lama dicabut' },
+          400: { description: 'INVALID_RESET_TOKEN' },
+          422: { description: 'VALIDATION_ERROR (kebijakan kata sandi / konfirmasi tidak cocok / reuse kata sandi lama)' },
+          429: { description: 'RATE_LIMITED (maks 5 req / 15 menit / IP)' },
+        },
+      },
+    },
+    '/auth/recovery-reset-password': {
+      post: {
+        summary: 'Reset kata sandi admin darurat menggunakan header X-Recovery-Key dan mencabut semua JWT lama',
+        tags: ['Auth'],
+        security: [{ RecoveryKeyAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/RecoveryResetPasswordInput' },
+            },
+          },
+        },
+        responses: {
+          200: { description: 'Kata sandi berhasil direset dan semua JWT lama dicabut' },
+          401: { description: 'UNAUTHORIZED (header X-Recovery-Key tidak ada)' },
+          403: { description: 'FORBIDDEN (X-Recovery-Key tidak valid)' },
+          404: { description: 'NOT_FOUND (akun admin tidak ditemukan atau tidak aktif)' },
+          422: { description: 'VALIDATION_ERROR' },
+          429: { description: 'RATE_LIMITED (maks 5 req / 15 menit / IP)' },
+          503: { description: 'RECOVERY_NOT_CONFIGURED (ADMIN_RECOVERY_KEY belum diatur)' },
         },
       },
     },

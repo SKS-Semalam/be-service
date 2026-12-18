@@ -15,12 +15,14 @@ process.env.ADMIN_WHATSAPP_NUMBER = '+628111111111';
 const { prisma } = require('../../src/config/prisma');
 const { createApp } = require('../../src/app');
 const { processIncomingMessage } = require('../../src/services/whatsapp.service');
+const whatsappService = require('../../src/services/whatsapp.service');
+const authService = require('../../src/services/auth.service');
 
 const app = createApp();
 
-function makeAuthToken() {
-  return jwt.sign({ username: 'admin' }, process.env.JWT_SECRET, {
-    subject: '11111111-1111-4111-8111-111111111111',
+function makeAuthToken(overrides = {}) {
+  return jwt.sign({ username: 'admin', tv: overrides.tv ?? 0 }, process.env.JWT_SECRET, {
+    subject: overrides.sub || '11111111-1111-4111-8111-111111111111',
     expiresIn: 3600,
   });
 }
@@ -37,6 +39,13 @@ function signWebhookPayload(payloadObj) {
 describe('GO Saudagar Back-End API Integration & Contract Tests', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    delete process.env.ADMIN_RECOVERY_KEY;
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValue({
+      id: '11111111-1111-4111-8111-111111111111',
+      username: 'admin',
+      isActive: true,
+      tokenVersion: 0,
+    });
   });
 
   it('GET /api/v1/health?ping=true returns ok without hitting DB', async () => {
@@ -1680,5 +1689,292 @@ describe('GO Saudagar Back-End API Integration & Contract Tests', () => {
         where: { id: itemId, status: 'pending', jumlah: { gte: 1 } },
       })
     );
+  });
+
+  it('POST /api/v1/auth/forgot-password sends WhatsApp OTP for active admin and prevents user enumeration', async () => {
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+      id: '11111111-1111-4111-8111-111111111111',
+      username: 'admin',
+      phoneNumber: '+6281234567890',
+      isActive: true,
+    });
+    vi.spyOn(prisma.passwordResetToken, 'findFirst').mockResolvedValueOnce(null);
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb) => {
+      const tx = {
+        passwordResetToken: {
+          updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+          create: vi.fn().mockResolvedValue({ id: 'tok-reset-1' }),
+        },
+      };
+      return cb(tx);
+    });
+    const waSpy = vi.spyOn(whatsappService, 'sendWhatsAppReply').mockResolvedValue({ ok: true });
+
+    const validRes = await request(app)
+      .post('/api/v1/auth/forgot-password')
+      .set('X-Forwarded-For', '10.10.1.1')
+      .send({ username: 'admin' });
+
+    expect(validRes.status).toBe(200);
+    expect(validRes.body.data.message).toContain('Jika akun terdaftar');
+    expect(waSpy).toHaveBeenCalledTimes(1);
+    expect(waSpy.mock.calls[0][0]).toBe('+6281234567890');
+    expect(waSpy.mock.calls[0][1]).toMatch(/\d{6}/);
+
+    // Unknown user returns identical 200 without sending WhatsApp
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce(null);
+    const unknownRes = await request(app)
+      .post('/api/v1/auth/forgot-password')
+      .set('X-Forwarded-For', '10.10.1.2')
+      .send({ username: 'nonexistent' });
+
+    expect(unknownRes.status).toBe(200);
+    expect(unknownRes.body.data.message).toBe(validRes.body.data.message);
+    expect(waSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('POST /api/v1/auth/reset-password resets password with valid OTP, revokes old JWT, and rejects invalid/replayed OTP', async () => {
+    const oldHash = await bcrypt.hash('OldPassword1', 4);
+    const adminId = '11111111-1111-4111-8111-111111111111';
+    const otp = '482910';
+    const otpHash = authService.hashResetOtp('admin', otp);
+    const changedAt = new Date('2026-12-18T08:00:00.000Z');
+
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+      id: adminId,
+      username: 'admin',
+      passwordHash: oldHash,
+      isActive: true,
+      tokenVersion: 0,
+    });
+    vi.spyOn(prisma.passwordResetToken, 'findFirst').mockResolvedValueOnce({
+      id: 'tok-valid-1',
+      adminUserId: adminId,
+      tokenHash: otpHash,
+      attempts: 0,
+      maxAttempts: 5,
+      expiresAt: new Date(Date.now() + 600_000),
+      usedAt: null,
+    });
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb) => {
+      const tx = {
+        passwordResetToken: {
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        adminUser: {
+          update: vi.fn().mockResolvedValue({
+            id: adminId,
+            username: 'admin',
+            tokenVersion: 1,
+            passwordChangedAt: changedAt,
+          }),
+        },
+      };
+      return cb(tx);
+    });
+
+    const resetRes = await request(app)
+      .post('/api/v1/auth/reset-password')
+      .set('X-Forwarded-For', '10.10.2.1')
+      .send({
+        username: 'admin',
+        otp,
+        new_password: 'NewPassword2',
+        confirm_password: 'NewPassword2',
+      });
+
+    expect(resetRes.status).toBe(200);
+    expect(resetRes.body.data.password_changed_at).toBe(changedAt.toISOString());
+    expect(JSON.stringify(resetRes.body)).not.toContain('NewPassword2');
+    expect(JSON.stringify(resetRes.body)).not.toContain(otp);
+
+    // Old JWT (tv=0) rejected when DB now has tokenVersion=1
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+      id: adminId,
+      username: 'admin',
+      isActive: true,
+      tokenVersion: 1,
+    });
+    const staleToken = makeAuthToken({ tv: 0 });
+    const revokedRes = await request(app)
+      .get('/api/v1/items')
+      .set('Authorization', `Bearer ${staleToken}`);
+    expect(revokedRes.status).toBe(401);
+    expect(revokedRes.body.error.code).toBe('TOKEN_REVOKED');
+
+    // New JWT (tv=1) accepted
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+      id: adminId,
+      username: 'admin',
+      isActive: true,
+      tokenVersion: 1,
+    });
+    vi.spyOn(prisma.item, 'findMany').mockResolvedValueOnce([]);
+    vi.spyOn(prisma.item, 'count').mockResolvedValue(0);
+    const freshToken = makeAuthToken({ tv: 1 });
+    const okRes = await request(app)
+      .get('/api/v1/items')
+      .set('Authorization', `Bearer ${freshToken}`);
+    expect(okRes.status).toBe(200);
+
+    // Expired/replayed OTP returns 400 INVALID_RESET_TOKEN
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+      id: adminId,
+      username: 'admin',
+      passwordHash: oldHash,
+      isActive: true,
+      tokenVersion: 1,
+    });
+    vi.spyOn(prisma.passwordResetToken, 'findFirst').mockResolvedValueOnce(null);
+    const replayRes = await request(app)
+      .post('/api/v1/auth/reset-password')
+      .set('X-Forwarded-For', '10.10.2.2')
+      .send({
+        username: 'admin',
+        otp,
+        new_password: 'NewPassword3',
+        confirm_password: 'NewPassword3',
+      });
+    expect(replayRes.status).toBe(400);
+    expect(replayRes.body.error.code).toBe('INVALID_RESET_TOKEN');
+  });
+
+  it('POST /api/v1/auth/recovery-reset-password validates X-Recovery-Key and resets password with JWT revocation', async () => {
+    const oldHash = await bcrypt.hash('OldPassword1', 4);
+    const adminId = '11111111-1111-4111-8111-111111111111';
+    const changedAt = new Date('2026-12-18T08:05:00.000Z');
+
+    // Missing env config -> 503
+    const unconfiguredRes = await request(app)
+      .post('/api/v1/auth/recovery-reset-password')
+      .set('X-Forwarded-For', '10.10.3.1')
+      .send({
+        username: 'admin',
+        new_password: 'NewPassword2',
+        confirm_password: 'NewPassword2',
+      });
+    expect(unconfiguredRes.status).toBe(503);
+    expect(unconfiguredRes.body.error.code).toBe('RECOVERY_NOT_CONFIGURED');
+
+    process.env.ADMIN_RECOVERY_KEY = 'emergency-recovery-secret-key';
+
+    // Missing header -> 401
+    const missingHdrRes = await request(app)
+      .post('/api/v1/auth/recovery-reset-password')
+      .set('X-Forwarded-For', '10.10.3.2')
+      .send({
+        username: 'admin',
+        new_password: 'NewPassword2',
+        confirm_password: 'NewPassword2',
+      });
+    expect(missingHdrRes.status).toBe(401);
+
+    // Wrong header -> 403
+    const wrongHdrRes = await request(app)
+      .post('/api/v1/auth/recovery-reset-password')
+      .set('X-Forwarded-For', '10.10.3.3')
+      .set('X-Recovery-Key', 'wrong-secret')
+      .send({
+        username: 'admin',
+        new_password: 'NewPassword2',
+        confirm_password: 'NewPassword2',
+      });
+    expect(wrongHdrRes.status).toBe(403);
+    expect(wrongHdrRes.body.error.code).toBe('FORBIDDEN');
+
+    // Valid key + unknown user -> 404
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce(null);
+    const notFoundRes = await request(app)
+      .post('/api/v1/auth/recovery-reset-password')
+      .set('X-Forwarded-For', '10.10.3.4')
+      .set('X-Recovery-Key', 'emergency-recovery-secret-key')
+      .send({
+        username: 'ghost',
+        new_password: 'NewPassword2',
+        confirm_password: 'NewPassword2',
+      });
+    expect(notFoundRes.status).toBe(404);
+    expect(notFoundRes.body.error.code).toBe('NOT_FOUND');
+
+    // Valid key + valid user -> 200
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValueOnce({
+      id: adminId,
+      username: 'admin',
+      passwordHash: oldHash,
+      isActive: true,
+      tokenVersion: 1,
+    });
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb) => {
+      const tx = {
+        passwordResetToken: {
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        adminUser: {
+          update: vi.fn().mockResolvedValue({
+            id: adminId,
+            username: 'admin',
+            tokenVersion: 2,
+            passwordChangedAt: changedAt,
+          }),
+        },
+      };
+      return cb(tx);
+    });
+
+    const okRes = await request(app)
+      .post('/api/v1/auth/recovery-reset-password')
+      .set('X-Forwarded-For', '10.10.3.5')
+      .set('X-Recovery-Key', 'emergency-recovery-secret-key')
+      .send({
+        username: 'admin',
+        new_password: 'NewPassword2',
+        confirm_password: 'NewPassword2',
+      });
+    expect(okRes.status).toBe(200);
+    expect(okRes.body.data.user).toEqual({ id: adminId, username: 'admin' });
+    expect(okRes.body.data.password_changed_at).toBe(changedAt.toISOString());
+  });
+
+  it('enforces rate limits on forgot-password (3/15m) and reset-password (5/15m)', async () => {
+    vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValue(null);
+
+    for (let i = 0; i < 3; i += 1) {
+      const res = await request(app)
+        .post('/api/v1/auth/forgot-password')
+        .set('X-Forwarded-For', '10.99.0.1')
+        .send({ username: 'unknown' });
+      expect(res.status).toBe(200);
+    }
+    const forgotLimited = await request(app)
+      .post('/api/v1/auth/forgot-password')
+      .set('X-Forwarded-For', '10.99.0.1')
+      .send({ username: 'unknown' });
+    expect(forgotLimited.status).toBe(429);
+    expect(forgotLimited.body.error.code).toBe('RATE_LIMITED');
+    expect(forgotLimited.body.error.request_id).toBeDefined();
+
+    for (let i = 0; i < 5; i += 1) {
+      const res = await request(app)
+        .post('/api/v1/auth/reset-password')
+        .set('X-Forwarded-For', '10.99.0.2')
+        .send({
+          username: 'unknown',
+          otp: '123456',
+          new_password: 'ValidPassword1',
+          confirm_password: 'ValidPassword1',
+        });
+      expect(res.status).toBe(400);
+    }
+    const resetLimited = await request(app)
+      .post('/api/v1/auth/reset-password')
+      .set('X-Forwarded-For', '10.99.0.2')
+      .send({
+        username: 'unknown',
+        otp: '123456',
+        new_password: 'ValidPassword1',
+        confirm_password: 'ValidPassword1',
+      });
+    expect(resetLimited.status).toBe(429);
+    expect(resetLimited.body.error.code).toBe('RATE_LIMITED');
   });
 });

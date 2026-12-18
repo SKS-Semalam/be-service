@@ -21,6 +21,10 @@ const env = {
 
   jwtSecret: process.env.JWT_SECRET || (process.env.NODE_ENV === 'test' ? 'test-jwt-secret-key' : ''),
   jwtExpiresInSeconds: parsePositiveInt(process.env.JWT_EXPIRES_IN, 28800),
+  adminRecoveryKey: process.env.ADMIN_RECOVERY_KEY || '',
+  passwordResetOtpTtlSeconds: parsePositiveInt(process.env.PASSWORD_RESET_OTP_TTL_SECONDS, 600),
+  passwordResetCooldownSeconds: parsePositiveInt(process.env.PASSWORD_RESET_COOLDOWN_SECONDS, 60),
+  passwordResetMaxAttempts: parsePositiveInt(process.env.PASSWORD_RESET_MAX_ATTEMPTS, 5),
 
   aiServiceUrl: (process.env.AI_SERVICE_URL || 'http://localhost:8000').replace(/\/+$/, ''),
   internalApiKey: process.env.INTERNAL_API_KEY || '',

@@ -19,8 +19,8 @@ class AppError extends Error {
 }
 
 class BadRequestError extends AppError {
-  constructor(message = 'Format permintaan tidak valid.') {
-    super(message, 'BAD_REQUEST', 400);
+  constructor(message = 'Format permintaan tidak valid.', code = 'BAD_REQUEST') {
+    super(message, code, 400);
   }
 }
 

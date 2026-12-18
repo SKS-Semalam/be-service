@@ -44,7 +44,7 @@ src/
 ├── middlewares/
 │   ├── auth.js                # Verifikasi Admin JWT (Authorization: Bearer)
 │   ├── internalAuth.js        # Verifikasi X-Internal-Key (timing-safe) & dual-auth middleware
-│   ├── webhookAuth.js         # Verifikasi Meta HMAC SHA-256 (X-Hub-Signature-256)
+│   ├── webhookAuth.js         # Verifikasi Meta HMAC SHA-256 & optional WAHA webhook secret/HMAC
 │   ├── rateLimiter.js         # Rate limiting login (5/menit) & API (100/menit)
 │   ├── requestId.js           # Sanitasi & injeksi X-Request-Id (UUID v4)
 │   └── errorHandler.js        # Error handler global (Zod, AppError, Prisma P2002/P2003/P2025/503)
@@ -54,7 +54,7 @@ src/
 │   ├── orders.routes.js       # CRUD & penambahan item order (/api/v1/orders/*)
 │   ├── items.routes.js        # CRUD & approval barang (/api/v1/items/*)
 │   ├── export.routes.js       # Ekspor manifes bea cukai (/api/v1/export)
-│   └── webhook.routes.js      # Meta WhatsApp webhook (/webhook/whatsapp)
+│   └── webhook.routes.js      # Meta WhatsApp & WAHA webhook (/webhook/whatsapp, /webhook/waha)
 ├── services/
 │   ├── auth.service.js        # Autentikasi admin & penerbitan JWT
 │   ├── orders.service.js      # Transaksi order + nested items, idempotency, sync itemSummary
@@ -215,12 +215,18 @@ tests/
 
 ---
 
-### 6. WhatsApp Cloud API Webhook
+### 6. WhatsApp Cloud API & WAHA Webhook
 
 | Method | Endpoint | Auth | Fungsi |
 |---|---|---|---|
 | `GET` | `/webhook/whatsapp` | `hub.verify_token` | Handshake verifikasi webhook Meta (`hub.mode=subscribe`, membandingkan token secara *timing-safe*, mengembalikan `hub.challenge`). |
 | `POST` | `/webhook/whatsapp` | `X-Hub-Signature-256` | Memverifikasi tanda tangan HMAC SHA-256, menyimpan pesan secara idempoten berdasarkan `wamid`, merespons `200 OK` seketika, lalu menjalankan orkestrasi AI `/chat` → `/predict-risk` → simpan `items` + sinkron `order.itemSummary` → kirim balasan WhatsApp secara asinkron. |
+| `POST` | `/webhook/waha` | Opsional (`X-Webhook-Hmac` / `X-Webhook-Secret`) | Menerima event `message` 1-on-1 dari WAHA (mendukung JID `@c.us` & `@lid`), mengabaikan `fromMe`/grup/broadcast/newsletter, lalu menjalankan orkestrasi AI dan membalas lewat WAHA. |
+
+**Fitur Keamanan & Kenyamanan Chat WhatsApp (WAHA):**
+- **Simulasi Mengetik & Anti-Ban:** Mengirim `sendSeen` → `startTyping` → jeda acak (`WAHA_MIN_TYPING_MS`–`WAHA_MAX_TYPING_MS`) → `stopTyping` → `sendText`, serta menjaga batas jendela layanan 24 jam.
+- **Auto-Reply (Quote) Saat Pesan Menumpuk:** Jika pelanggan mengirim 2+ pesan berturut-turut sebelum balasan selesai dikirim, bot otomatis menyertakan `reply_to` (WAHA) / `context.message_id` (Meta) agar tiap balasan merujuk ke pesan yang tepat.
+- **Eskalasi Admin & Barang Berisiko Tinggi:** Saat `escalate = true` atau `risk_level = "high"`, bot melampirkan tautan `https://wa.me/<ADMIN_WHATSAPP_NUMBER>` dan mengirim kartu kontak admin via WAHA (`/api/sendContactVcard`).
 
 ---
 
@@ -267,6 +273,7 @@ Seluruh error API mengembalikan amplop JSON konsisten disertai `request_id`:
    - `INTERNAL_API_KEY`: Kunci rahasia bersama antara Express BE dan FastAPI AI/ML (`X-Internal-Key`)
    - `AI_SERVICE_URL` & `AI_MOCK_MODE=true` *(set `true` untuk pengembangan lokal tanpa FastAPI aktif)*
    - `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `ADMIN_WHATSAPP_NUMBER`
+   - `WAHA_BASE_URL`, `WAHA_API_KEY`, `WAHA_SESSION`, `WAHA_WEBHOOK_SECRET`, `WAHA_MIN_TYPING_MS`, `WAHA_MAX_TYPING_MS` *(integrasi WAHA & jeda random mengetik)*
    - `CORS_ORIGIN`: Origin frontend (pisahkan dengan koma jika lebih dari satu)
 
 2. **Install dependensi & generate Prisma Client:**
@@ -291,7 +298,15 @@ Seluruh error API mengembalikan amplop JSON konsisten disertai `request_id`:
    ```
    - API v1: `http://localhost:3000/api/v1` (alias: `http://localhost:3000/api`)
    - Swagger UI: `http://localhost:3000/api-docs`
-   - Webhook WhatsApp: `http://localhost:3000/webhook/whatsapp`
+   - Webhook Meta WhatsApp: `http://localhost:3000/webhook/whatsapp`
+   - Webhook WAHA: `http://localhost:3000/webhook/waha`
+
+### Menjalankan via Docker Compose (dari root repositori)
+Jika menjalankan `be-service` bersama `ai-service` lewat [docker-compose.yml](../docker-compose.yml):
+```bash
+docker compose up -d --build be-service
+```
+Container mengekspos port `3000` ke port host **`3033`** (`http://localhost:3033/api/v1/health`) dan terhubung ke `ai-service` melalui network `saudagar-network` (`AI_SERVICE_URL=http://ai-service:8000`).
 
 ---
 

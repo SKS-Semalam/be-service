@@ -245,18 +245,130 @@ async function persistIncomingMessage(msg) {
   }
 }
 
-async function getOrCreateOpenOrder(sessionId) {
+function normalizeCompareText(val) {
+  return String(val || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizePhoneDigits(val) {
+  return String(val || '').replace(/[^\d]/g, '');
+}
+
+function shouldCreateNewOrder(existingOrder, firstItem = {}, messageText = '') {
+  if (!existingOrder) return true;
+
+  const hasExistingData =
+    (Array.isArray(existingOrder.items) && existingOrder.items.length > 0) ||
+    Boolean(existingOrder.shipper) ||
+    Boolean(existingOrder.consignee);
+  if (!hasExistingData) return false;
+
+  if (/\b(order|pesanan|pengiriman|kirim|paket)\s+(baru|lagi|berbeda|lain)\b|\bbuat\s+baru\b/i.test(messageText)) {
+    return true;
+  }
+
+  const oldConsignee = existingOrder.consignee;
+  if (oldConsignee) {
+    if (
+      firstItem.nama_penerima &&
+      oldConsignee.name &&
+      normalizeCompareText(firstItem.nama_penerima) !== normalizeCompareText(oldConsignee.name)
+    ) {
+      return true;
+    }
+    if (
+      firstItem.alamat_tujuan &&
+      oldConsignee.address &&
+      normalizeCompareText(firstItem.alamat_tujuan) !== normalizeCompareText(oldConsignee.address)
+    ) {
+      return true;
+    }
+    if (
+      firstItem.no_telp_penerima &&
+      oldConsignee.phone &&
+      normalizePhoneDigits(firstItem.no_telp_penerima) !== normalizePhoneDigits(oldConsignee.phone)
+    ) {
+      return true;
+    }
+  }
+
+  const oldShipper = existingOrder.shipper;
+  if (oldShipper) {
+    if (
+      firstItem.nama_pengirim &&
+      oldShipper.name &&
+      normalizeCompareText(firstItem.nama_pengirim) !== normalizeCompareText(oldShipper.name)
+    ) {
+      return true;
+    }
+    if (
+      firstItem.alamat_pengirim &&
+      oldShipper.address &&
+      normalizeCompareText(firstItem.alamat_pengirim) !== normalizeCompareText(oldShipper.address)
+    ) {
+      return true;
+    }
+  }
+
+  const existingCountries = new Set(
+    (existingOrder.items || []).map((it) => normalizeCompareText(it.negaraTujuan)).filter(Boolean)
+  );
+  if (
+    firstItem.negara_tujuan &&
+    existingCountries.size > 0 &&
+    !existingCountries.has(normalizeCompareText(firstItem.negara_tujuan))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function filterDuplicateItemsForExistingOrder(existingItems = [], extractedItems = [], messageText = '') {
+  if (!existingItems.length || !extractedItems.length) return extractedItems;
+
+  const existingKeys = new Set(
+    existingItems.map(
+      (it) => `${normalizeCompareText(it.namaBarang)}|${Number(it.jumlah) || 1}|${normalizeCompareText(it.satuan)}`
+    )
+  );
+  const normMsg = normalizeCompareText(messageText);
+
+  return extractedItems.filter((raw) => {
+    const nama = normalizeCompareText(raw.nama_barang);
+    const jumlah = Math.max(1, parseInt(raw.jumlah, 10) || 1);
+    const satuan = normalizeCompareText(raw.satuan || 'pcs');
+    const key = `${nama}|${jumlah}|${satuan}`;
+
+    if (!existingKeys.has(key)) return true;
+    if (extractedItems.length > 1) return false;
+    return nama.length > 0 && normMsg.includes(nama);
+  });
+}
+
+async function getOrCreateOpenOrder(sessionId, firstItem = {}, messageText = '') {
   const existing = await prisma.order.findFirst({
     where: { sessionId, status: 'open' },
+    orderBy: { createdAt: 'desc' },
+    include: {
+      shipper: true,
+      consignee: true,
+      items: {
+        where: { status: { not: 'deleted' } },
+        select: { id: true, namaBarang: true, jumlah: true, satuan: true, negaraTujuan: true },
+      },
+    },
   });
-  if (existing) return existing;
+  if (existing && !shouldCreateNewOrder(existing, firstItem, messageText)) {
+    return existing;
+  }
 
-  return prisma.order.create({
+  const created = await prisma.order.create({
     data: {
       sessionId,
       status: 'open',
     },
   });
+  return { ...created, items: [] };
 }
 
 function normalizeAdminWaDigits(rawNumber) {
@@ -459,11 +571,13 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
       data: { partialItems: [] },
     });
 
-    const order = await getOrCreateOpenOrder(session.id);
+    const firstItem = extractedItems[0] || {};
+    const order = await getOrCreateOpenOrder(session.id, firstItem, chatMessage.text);
     linkedOrderId = order.id;
+    const itemsToSave = filterDuplicateItemsForExistingOrder(order.items || [], extractedItems, chatMessage.text);
     const savedItems = [];
 
-    for (const rawItem of extractedItems) {
+    for (const rawItem of itemsToSave) {
       const normalizedCountry =
         typeof rawItem.negara_tujuan === 'string'
           ? rawItem.negara_tujuan.trim().toUpperCase()
@@ -481,7 +595,7 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
         requestId
       );
 
-      const isHigh = risk?.risk_level === 'high';
+      const isHigh = risk?.risk_level === 'high' || Boolean(risk?.is_dangerous);
       if (isHigh) hasHighRiskItem = true;
 
       const created = await prisma.item.create({
@@ -507,8 +621,7 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
       savedItems.push(created);
     }
 
-    const firstItem = extractedItems[0] || {};
-    const weightSum = extractedItems.reduce((acc, it) => {
+    const weightSum = itemsToSave.reduce((acc, it) => {
       const w = Number(it.berat_kg);
       return Number.isFinite(w) && w > 0 ? acc + w : acc;
     }, 0);
@@ -579,7 +692,9 @@ async function processIncomingMessage({ session, chatMessage, msg, requestId }) 
     }
 
     await Promise.all(erdUpdates);
-    finalReply = `${finalReply}\n\n${formatConfirmationSummary(savedItems)}`;
+    if (savedItems.length > 0) {
+      finalReply = `${finalReply}\n\n${formatConfirmationSummary(savedItems)}`;
+    }
   }
 
   if (chatRes.escalate || hasHighRiskItem) {
@@ -650,6 +765,8 @@ function extractMessagesFromWahaWebhook(body) {
 module.exports = {
   sendWhatsAppReply,
   sendWahaAdminContact,
+  shouldCreateNewOrder,
+  filterDuplicateItemsForExistingOrder,
   markChatInFlight,
   releaseChatInFlight,
   isChatStacked,

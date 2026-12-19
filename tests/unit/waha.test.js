@@ -7,6 +7,8 @@ const {
   isWithin24HourWindow,
   normalizeAdminWaDigits,
   formatAdminEscalationSuffix,
+  shouldCreateNewOrder,
+  filterDuplicateItemsForExistingOrder,
   sendWhatsAppReply,
   markChatInFlight,
   releaseChatInFlight,
@@ -168,5 +170,56 @@ describe('WAHA Webhook Extractor & Anti-Ban Guards', () => {
       env.wahaBaseUrl = prevBase;
       env.wahaSession = prevSession;
     }
+  });
+
+  it('creates a new order when recipient/shipper/country differs and reuses when same shipment', () => {
+    const existingOrder = {
+      id: 'ord-1',
+      shipper: { name: 'Aditya Pratama', address: 'Sleman Yogyakarta' },
+      consignee: { name: 'Adam Zhafran', address: 'Seoul Gangnam', phone: '+821055570690' },
+      items: [{ namaBarang: 'mie goreng', jumlah: 1, satuan: 'pcs', negaraTujuan: 'KR' }],
+    };
+
+    expect(
+      shouldCreateNewOrder(
+        existingOrder,
+        { nama_penerima: 'Adam Zhafran', alamat_tujuan: 'Seoul Gangnam', negara_tujuan: 'KR' },
+        'tambah keripik 2 pack'
+      )
+    ).toBe(false);
+
+    expect(
+      shouldCreateNewOrder(
+        existingOrder,
+        { nama_penerima: 'Budi Santoso', alamat_tujuan: 'Busan', negara_tujuan: 'KR' },
+        'kirim ke Budi di Busan'
+      )
+    ).toBe(true);
+
+    expect(
+      shouldCreateNewOrder(
+        existingOrder,
+        { nama_penerima: 'Adam Zhafran', negara_tujuan: 'MY' },
+        'kirim ke Malaysia'
+      )
+    ).toBe(true);
+
+    expect(
+      shouldCreateNewOrder(existingOrder, { nama_penerima: 'Adam Zhafran' }, 'buat pengiriman baru ya')
+    ).toBe(true);
+  });
+
+  it('filters out echoed previous items when adding a new item to an existing order', () => {
+    const existingItems = [{ namaBarang: 'mie goreng', jumlah: 1, satuan: 'pcs' }];
+    const llmItems = [
+      { nama_barang: 'mie goreng', jumlah: 1, satuan: 'pcs' },
+      { nama_barang: 'keripik singkong', jumlah: 2, satuan: 'pack' },
+    ];
+    const filtered = filterDuplicateItemsForExistingOrder(
+      existingItems,
+      llmItems,
+      'tambahin keripik singkong 2 pack dong'
+    );
+    expect(filtered).toEqual([{ nama_barang: 'keripik singkong', jumlah: 2, satuan: 'pack' }]);
   });
 });

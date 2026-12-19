@@ -315,3 +315,5 @@ Container mengekspos port `3000` ke port host **`3033`** (`http://localhost:3033
 npm test
 ```
 *(Di Windows PowerShell yang membatasi eksekusi skrip `.ps1`, gunakan `npm.cmd test` dan `npx.cmd prisma ...`.)*
+
+Rincian skenario dan hasil pengujian terbaru tersedia di [tests/README.md](tests/README.md).
